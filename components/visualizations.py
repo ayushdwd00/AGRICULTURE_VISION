@@ -18,6 +18,9 @@ from utils.config import CONFIDENCE_THRESHOLD, THEME_COLORS
 
 __all__ = [
     "plot_top_predictions",
+    "plot_visual_observations_chart",
+    "plot_severity_gauge",
+    "plot_diagnostic_flow",
     "plot_weather_indicators",
     "plot_weather_forecast_timeseries",
     "plot_fertilizer_crop_comparison",
@@ -400,6 +403,152 @@ def plot_scheme_land_limits(schemes: List[Dict[str, Any]]) -> go.Figure:
         paper_bgcolor="#FFFFFF",
         margin=dict(l=10, r=10, t=40, b=20),
         height=260,
+    )
+    return fig
+
+
+def plot_visual_observations_chart(visual_signals: Dict[str, float]) -> Optional[go.Figure]:
+    """
+    Visualize directly measured visual appearance cues in the uploaded specimen
+    (healthy green/produce tones vs. yellowing, dark/brown lesions, and pale patches).
+    Returns None when insufficient non-zero signals exist.
+    """
+    if not visual_signals:
+        return None
+
+    items = [
+        ("Healthy Green / Produce Tone", float(visual_signals.get("green_foliage", 0.0)) + float(visual_signals.get("fruit_tones", 0.0)), "#2D5A27"),
+        ("Dark / Brown Lesion Marks", float(visual_signals.get("dark_lesions", 0.0)), "#B91C1C"),
+        ("Yellowing / Chlorosis", float(visual_signals.get("yellowing", 0.0)), "#D97706"),
+        ("Pale / Bleached Patches", float(visual_signals.get("pale_patches", 0.0)), "#6B7280"),
+    ]
+    non_zero = [(lbl, val, col) for lbl, val, col in items if val >= 0.01]
+    if len(non_zero) < 2 and (not non_zero or non_zero[0][1] < 0.05):
+        return None
+
+    labels = [x[0] for x in reversed(non_zero)]
+    # Normalize to a 0-100 relative visual index so users see comparative signal strength
+    # without misinterpreting pixel proportions as clinical affected-area percentages.
+    total = sum(x[1] for x in non_zero) or 1.0
+    scores = [round((x[1] / total) * 100.0, 1) for x in reversed(non_zero)]
+    colors = [x[2] for x in reversed(non_zero)]
+
+    fig = go.Figure(
+        go.Bar(
+            x=scores,
+            y=labels,
+            orientation="h",
+            marker=dict(color=colors, cornerradius=6),
+            text=[f"{s:.0f} idx" for s in scores],
+            textposition="auto",
+            hovertemplate="<b>%{y}</b><br>Relative visual signal index: %{x:.1f}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        title=dict(
+            text="Observed Visual Feature Balance (Image Cue Index)",
+            font=dict(family="Playfair Display, Georgia, serif", size=14, color="#1B3D26"),
+        ),
+        xaxis=dict(
+            title="Relative Visual Signal Index (not % crop area)",
+            range=[0, 105],
+            showgrid=True,
+            gridcolor="rgba(27,61,38,0.08)",
+        ),
+        yaxis=dict(showgrid=False),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=10, r=15, t=38, b=25),
+        height=230,
+    )
+    return fig
+
+
+def plot_severity_gauge(severity_level: str) -> Optional[go.Figure]:
+    """Render a clean qualitative severity indicator (None/Healthy, Low, Moderate, High)."""
+    mapping = {
+        "None (healthy)": (12, "#166534", "Healthy"),
+        "Low": (32, "#2D5A27", "Low"),
+        "Moderate": (62, "#D97706", "Moderate"),
+        "High": (88, "#B91C1C", "High"),
+    }
+    if severity_level not in mapping:
+        return None
+
+    val, bar_color, label = mapping[severity_level]
+    fig = go.Figure(
+        go.Indicator(
+            mode="gauge",
+            value=val,
+            title={"text": f"Severity Level: {label}", "font": {"size": 14, "color": "#1B3D26"}},
+            gauge={
+                "axis": {"range": [0, 100], "tickvals": [15, 45, 75, 95], "ticktext": ["Healthy", "Low", "Moderate", "High"]},
+                "bar": {"color": bar_color, "thickness": 0.35},
+                "bgcolor": "#F7F5EE",
+                "steps": [
+                    {"range": [0, 25], "color": "#ECFDF5"},
+                    {"range": [25, 50], "color": "#F0FDF4"},
+                    {"range": [50, 75], "color": "#FEF3C7"},
+                    {"range": [75, 100], "color": "#FEE2E2"},
+                ],
+            },
+        )
+    )
+    fig.update_layout(
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=15, r=15, t=42, b=10),
+        height=210,
+    )
+    return fig
+
+
+def plot_diagnostic_flow(flow_steps: List[Dict[str, str]]) -> Optional[go.Figure]:
+    """Render a simple diagnostic flow diagram showing which stages ran for this assessment."""
+    if not flow_steps:
+        return None
+
+    status_colors = {
+        "Completed": "#1B3D26",
+        "Applied": "#2D5A27",
+        "Supported model assessment": "#1B3D26",
+        "Preliminary visual assessment": "#D97706",
+        "Preliminary assessment": "#D97706",
+        "Outside Scope": "#D97706",
+        "Disagreement": "#B91C1C",
+        "More information needed": "#B91C1C",
+        "Error": "#B91C1C",
+    }
+
+    xs = list(range(len(flow_steps)))
+    ys = [1] * len(flow_steps)
+    colors = [status_colors.get(step["status"], "#828479") for step in flow_steps]
+    texts = [f"<b>{step['stage']}</b><br>{step['status']}" for step in flow_steps]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=xs,
+            y=ys,
+            mode="lines+markers+text",
+            line=dict(color="rgba(27,61,38,0.28)", width=3),
+            marker=dict(size=24, color=colors, line=dict(width=2, color="#FFFFFF")),
+            text=texts,
+            textposition="bottom center",
+            hoverinfo="text",
+        )
+    )
+    fig.update_layout(
+        title=dict(
+            text="Assessment Flow Applied",
+            font=dict(family="Playfair Display, Georgia, serif", size=14, color="#1B3D26"),
+        ),
+        xaxis=dict(visible=False, range=[-0.6, len(flow_steps) - 0.4]),
+        yaxis=dict(visible=False, range=[0.35, 1.3]),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=10, r=10, t=36, b=10),
+        height=175,
+        showlegend=False,
     )
     return fig
 

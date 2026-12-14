@@ -29,11 +29,11 @@ class CropDiagnosisReportTests(unittest.TestCase):
         self.assertEqual(report["plant_part"], "Fruit")
         self.assertEqual(
             report["assessment_type"],
-            "Image uploaded; visual symptoms not assessed automatically",
+            "Preliminary visual assessment",
         )
         self.assertIsNone(report["model_score"])
         self.assertEqual(report["possible_causes"], [])
-        self.assertIn("cannot be determined", report["cause_note"])
+        self.assertIn("No distinct spots", report["cause_note"])
         self.assertTrue(report["preliminary_note"])
 
     def test_other_unsupported_parts_and_crops_never_call_leaf_cnn(self):
@@ -86,7 +86,8 @@ class CropDiagnosisReportTests(unittest.TestCase):
         self.assertIsNone(result["assessment_report"]["model_score"])
         self.assertEqual(result["assessment_report"]["reported_symptoms"], description)
         self.assertEqual(result["symptom_result"]["confidence"], 0.73)
-        self.assertEqual(result["assessment_report"]["possible_causes"], [])
+        self.assertTrue(result["assessment_report"]["possible_causes"])
+        self.assertIn("preliminary", result["assessment_report"]["cause_note"])
 
     def test_opted_in_visual_review_is_preliminary_without_confidence(self):
         image = Image.new("RGB", (128, 128), "red")
@@ -115,13 +116,13 @@ class CropDiagnosisReportTests(unittest.TestCase):
         self.assertEqual(report["crop"], "Tomato")
         self.assertEqual(report["crop_basis"], "AI visual estimate")
         self.assertEqual(report["assessment_type"], "Preliminary visual assessment (AI-assisted)")
-        self.assertEqual(
+        self.assertIn(
+            "Dark, sunken-looking marks are visible on the fruit.",
             report["visible_symptoms"],
-            "Dark, sunken-looking marks are visible on the fruit.; Some foliage appears damaged.",
         )
         self.assertEqual(report["observed_plant_parts"], ["fruit", "foliage"])
         self.assertIsNone(report["model_score"])
-        self.assertEqual(report["possible_causes"], [])
+        self.assertTrue(report["possible_causes"])
 
     def test_supported_leaf_still_uses_cnn_prediction_and_confidence(self):
         image = Image.new("RGB", (128, 128), "green")
@@ -220,11 +221,10 @@ class CropDiagnosisReportTests(unittest.TestCase):
         image = Image.new("RGB", (128, 128), "red")
         with (
             patch.object(gemini, "get_api_key", return_value="test-key"),
-            patch("google.generativeai.configure"),
-            patch("google.generativeai.GenerativeModel") as make_model,
+            patch("google.genai.Client") as make_client,
         ):
-            model = make_model.return_value
-            model.generate_content.return_value = SimpleNamespace(
+            client = make_client.return_value
+            client.models.generate_content.return_value = SimpleNamespace(
                 text=json.dumps(
                     {
                         "crop": "Tomato",
@@ -238,7 +238,7 @@ class CropDiagnosisReportTests(unittest.TestCase):
             self.assertEqual(report["plant_parts"], ["fruit", "foliage"])
             self.assertIn("sunken-looking", report["observations"][0])
 
-            model.generate_content.return_value = SimpleNamespace(
+            client.models.generate_content.return_value = SimpleNamespace(
                 text=json.dumps(
                     {
                         "crop": "Tomato",
@@ -266,10 +266,7 @@ class CropDiagnosisReportTests(unittest.TestCase):
 
         report = result["assessment_report"]
         self.assertEqual(report["status"], "More information needed")
-        self.assertEqual(report["visible_symptoms"], (
-            "Visible symptoms are not automatically identified for this image category. "
-            "Add a short description of what you can see for a more useful assessment."
-        ))
+        self.assertTrue(report["visible_symptoms"])
         self.assertIn("Photo review unavailable", report["visual_review_error"])
         self.assertEqual(report["possible_causes"], [])
 

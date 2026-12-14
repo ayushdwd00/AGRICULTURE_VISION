@@ -1,22 +1,23 @@
 """
 pages/1_Crop_Doctor.py
 ======================
-Crop Doctor: Plant pathology diagnosis combining fine-tuned MobileNetV2 vision,
-Random Forest symptom classification, Grad-CAM heatmap explainability, and multi-category
-plant part support (Leaves, Fruits, Vegetables, Field Crops, Whole Plants).
+Crop Doctor: Plant health assessment combining validated MobileNetV2 leaf disease
+classification (14 crops / 38 leaf classes), local OpenCV visual observation analysis
+for all plant parts, Random Forest symptom text classification, Grad-CAM visual
+explainability, and a structured 7-section Plant Health Assessment report.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
+import logging
 from PIL import Image
 import streamlit as st
 
 from components.botanical_elements import (
     inject_botanical_theme,
+    render_footer,
     render_page_header,
     render_section_title,
-    render_footer,
 )
 from components.cards import (
     render_alert_box,
@@ -24,30 +25,41 @@ from components.cards import (
     render_metric_card,
 )
 from components.navigation import render_sidebar_status
-from components.three_scene import render_3d_plant_scene
-from components.visualizations import plot_top_predictions
+from components.visualizations import (
+    plot_diagnostic_flow,
+    plot_severity_gauge,
+    plot_top_predictions,
+    plot_visual_observations_chart,
+)
+
 try:
     from modules.crop_doctor import (
+        CROP_CATEGORIES,
         EXTENDED_AGRICULTURAL_CROPS,
         PLANT_PART_OPTIONS,
         VERIFIED_VISION_CROPS,
     )
 except (ImportError, AttributeError):
     from services.crop_diagnosis import (
+        CROP_CATEGORIES,
         EXTENDED_AGRICULTURAL_CROPS,
         PLANT_PART_OPTIONS,
         VERIFIED_VISION_CROPS,
     )
+
 from services.crop_diagnosis import (
     check_diagnostic_eligibility,
     check_vision_model_status,
     generate_gradcam_explanation,
+    get_model_setup_details,
     run_crop_diagnosis,
 )
-from utils.config import CONFIDENCE_THRESHOLD
+from utils.config import CONFIDENCE_THRESHOLD, MAX_UPLOAD_SIZE_BYTES, MAX_UPLOAD_SIZE_MB
 from utils.gemini import is_configured as is_visual_review_configured
 from utils.image_processing import load_image_safely, resize_thumbnail
 from utils.validators import validate_image_upload
+
+logger = logging.getLogger("agrivision.crop_doctor_page")
 
 st.set_page_config(
     page_title="Crop Doctor · AgriVision",
@@ -61,39 +73,115 @@ render_sidebar_status()
 render_page_header(
     eyebrow="Agricultural Diagnostic Intelligence · Multi-Category Support",
     title="Crop Doctor",
-    description="Upload a plant photo for a leaf diagnosis where supported, or a cautious preliminary assessment for other plant parts.",
+    description="Upload plant photos for leaf disease classification (on supported crops) or preliminary visual health assessment across fruits, vegetables, field crops, stems, roots, flowers, and whole plants.",
     icon="🩺",
 )
 
-# Build crop selection list
-SUPPORTED_CROP_LIST = ["Auto-detect from supported crops"] + list(VERIFIED_VISION_CROPS.keys())
-CROP_OPTIONS = SUPPORTED_CROP_LIST + ["────────── Extended Crops ──────────"] + EXTENDED_AGRICULTURAL_CROPS
-PLANT_PART_CHOICES = ["Select plant part"] + PLANT_PART_OPTIONS
+# Concise single scope notice (Section 9)
+st.markdown(
+    """
+    <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-left:4px solid #2D5A27;border-radius:10px;padding:0.75rem 1rem;font-size:0.86rem;color:#2A2A26;margin-bottom:14px;">
+        <b>Model Scope:</b> Automated disease classification is validated for <b>leaves</b> of 14 crops (Apple, Blueberry, Cherry, Corn/Maize, Grape, Orange/Citrus, Peach, Bell Pepper, Potato, Raspberry, Soybean, Squash, Strawberry, Tomato). All other crops and plant parts (fruit, vegetables, stems, roots, flowers, seeds, whole plants) receive pixel-based visual observations and preliminary agronomic guidance.
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-# Session state initialization for Crop Doctor
-if "crop_image" not in st.session_state:
+# Category & Crop Options
+CATEGORY_CHOICES = ["Auto-detect / All categories"] + list(CROP_CATEGORIES.keys())
+SUPPORTED_CROP_LIST = ["Auto-detect from supported crops"] + list(VERIFIED_VISION_CROPS.keys())
+ALL_CROP_OPTIONS = (
+    SUPPORTED_CROP_LIST
+    + ["────────── Extended Crops ──────────"]
+    + EXTENDED_AGRICULTURAL_CROPS
+)
+PLANT_PART_CHOICES = ["Select plant part"] + PLANT_PART_OPTIONS
+GROWTH_STAGE_OPTIONS = [
+    "Not specified",
+    "Seedling / Nursery",
+    "Vegetative Growth",
+    "Flowering",
+    "Fruiting / Pod / Grain Filling",
+    "Maturity / Harvest",
+]
+
+# Handle full form reset before widgets are instantiated
+if st.session_state.pop("crop_doctor_reset_pending", False):
     st.session_state.crop_image = None
-if "crop_filename" not in st.session_state:
+    st.session_state.crop_images = []
     st.session_state.crop_filename = None
-if "plant_part" not in st.session_state:
+    st.session_state.crop_filenames = []
+    st.session_state.crop_file_sig = None
+    st.session_state.crop_from_uploader = False
+    st.session_state.plant_category = CATEGORY_CHOICES[0]
+    st.session_state.plant_category_select = CATEGORY_CHOICES[0]
     st.session_state.plant_part = PLANT_PART_CHOICES[0]
-if "selected_crop" not in st.session_state:
+    st.session_state.plant_part_select = PLANT_PART_CHOICES[0]
     st.session_state.selected_crop = SUPPORTED_CROP_LIST[0]
-if "diagnosis_result" not in st.session_state:
+    st.session_state.crop_species_select = SUPPORTED_CROP_LIST[0]
+    st.session_state.crop_variety_input = ""
+    st.session_state.growth_stage_select = GROWTH_STAGE_OPTIONS[0]
+    st.session_state.crop_location_input = ""
+    st.session_state.symptom_text_input = ""
+    st.session_state.uploader_nonce = st.session_state.get("uploader_nonce", 0) + 1
     st.session_state.diagnosis_result = None
-if "gradcam_result" not in st.session_state:
     st.session_state.gradcam_result = None
 
-# Diagnostic Input Layout
-col_upload, col_preview = st.columns([1.1, 0.9], gap="large")
+# Session state initialization
+for key, default in (
+    ("crop_image", None),
+    ("crop_images", []),
+    ("crop_filename", None),
+    ("crop_filenames", []),
+    ("crop_file_sig", None),
+    ("crop_from_uploader", False),
+    ("uploader_nonce", 0),
+    ("plant_category", CATEGORY_CHOICES[0]),
+    ("plant_part", PLANT_PART_CHOICES[0]),
+    ("selected_crop", SUPPORTED_CROP_LIST[0]),
+    ("diagnosis_result", None),
+    ("gradcam_result", None),
+):
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+if "plant_category_select" not in st.session_state:
+    st.session_state.plant_category_select = st.session_state.plant_category
+if "plant_part_select" not in st.session_state:
+    st.session_state.plant_part_select = (
+        st.session_state.plant_part
+        if st.session_state.plant_part in PLANT_PART_CHOICES
+        else PLANT_PART_CHOICES[0]
+    )
+
+# Build dynamic crop choices based on chosen category
+active_cat = st.session_state.get("plant_category_select", CATEGORY_CHOICES[0])
+if active_cat in CROP_CATEGORIES:
+    CROP_OPTIONS = ["Auto-detect from supported crops"] + CROP_CATEGORIES[active_cat]
+else:
+    CROP_OPTIONS = ALL_CROP_OPTIONS
+
+if "crop_species_select" not in st.session_state:
+    st.session_state.crop_species_select = (
+        st.session_state.selected_crop
+        if st.session_state.selected_crop in CROP_OPTIONS
+        else CROP_OPTIONS[0]
+    )
+elif "──────" in str(st.session_state.crop_species_select):
+    st.session_state.crop_species_select = "Other / General Crop"
+elif st.session_state.crop_species_select not in CROP_OPTIONS:
+    st.session_state.crop_species_select = CROP_OPTIONS[0]
+
+# Main Workflow Layout
+col_upload, col_preview = st.columns([1.15, 0.85], gap="large")
 
 with col_upload:
-    # 1. Specimen Category & Crop Selectors
+    # Stage 1: Identify Your Plant
     st.markdown(
         """
-        <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.4rem;box-shadow:0 4px 16px rgba(0,0,0,0.03);margin-bottom:14px;">
-            <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.25rem;color:#1B3D26;margin-bottom:4px;">1. Select Plant Part & Crop Category</div>
-            <div style="font-size:0.85rem;color:#5E6057;margin-bottom:12px;">Choose the crop and plant part shown. Only supported leaf photos use the leaf classifier.</div>
+        <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.2rem 1.4rem;box-shadow:0 4px 16px rgba(0,0,0,0.03);margin-bottom:12px;">
+            <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.22rem;color:#1B3D26;margin-bottom:4px;">1. Identify Your Plant</div>
+            <div style="font-size:0.85rem;color:#5E6057;">Select the plant part shown and crop species (or leave crop on Auto-detect). Optional details improve context.</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -101,14 +189,11 @@ with col_upload:
 
     col_part, col_crop = st.columns(2)
     with col_part:
-        part_idx = 0
-        if st.session_state.plant_part in PLANT_PART_CHOICES:
-            part_idx = PLANT_PART_CHOICES.index(st.session_state.plant_part)
         selected_part = st.selectbox(
-            "Plant Part / Organ",
+            "Plant Part / Organ *",
             options=PLANT_PART_CHOICES,
-            index=part_idx,
-            help="Choose the main plant part shown. Only selected supported leaves use the leaf diagnosis model.",
+            key="plant_part_select",
+            help="Required: select the main plant part shown in your photo.",
         )
         if selected_part != st.session_state.plant_part:
             st.session_state.plant_part = selected_part
@@ -116,24 +201,52 @@ with col_upload:
             st.session_state.gradcam_result = None
 
     with col_crop:
-        crop_idx = 0
-        if st.session_state.selected_crop in CROP_OPTIONS:
-            crop_idx = CROP_OPTIONS.index(st.session_state.selected_crop)
         chosen_crop = st.selectbox(
             "Crop Species",
             options=CROP_OPTIONS,
-            index=crop_idx,
-            help="Select the specific agricultural crop.",
+            key="crop_species_select",
+            help="Choose the crop manually or leave on Auto-detect.",
         )
-        # Prevent selecting the divider
-        if "──────" in chosen_crop:
-            chosen_crop = "Other / General Crop"
-        if chosen_crop != st.session_state.selected_crop:
-            st.session_state.selected_crop = chosen_crop
+        effective_crop = "Other / General Crop" if "──────" in chosen_crop else chosen_crop
+        if effective_crop != st.session_state.selected_crop:
+            st.session_state.selected_crop = effective_crop
             st.session_state.diagnosis_result = None
             st.session_state.gradcam_result = None
 
-    # Check diagnostic eligibility dynamically
+    col_cat, col_var = st.columns(2)
+    with col_cat:
+        selected_category = st.selectbox(
+            "Plant Category (Optional)",
+            options=CATEGORY_CHOICES,
+            key="plant_category_select",
+            help="Filter crops by Field Crops, Vegetables, or Fruits.",
+        )
+        if selected_category != st.session_state.plant_category:
+            st.session_state.plant_category = selected_category
+
+    with col_var:
+        variety_input = st.text_input(
+            "Specific Plant / Variety (Optional)",
+            placeholder="e.g., Roma tomato, Alphonso, Kufri Jyoti",
+            key="crop_variety_input",
+        )
+
+    with st.expander("Optional Context (Growth Stage & Location)", expanded=False):
+        col_stage, col_loc = st.columns(2)
+        with col_stage:
+            growth_stage = st.selectbox(
+                "Growth Stage",
+                options=GROWTH_STAGE_OPTIONS,
+                key="growth_stage_select",
+            )
+        with col_loc:
+            location_input = st.text_input(
+                "Location",
+                placeholder="e.g., Pune, Maharashtra",
+                key="crop_location_input",
+            )
+
+    # Check diagnostic eligibility & model readiness
     eligibility_check = check_diagnostic_eligibility(
         plant_part=st.session_state.plant_part,
         crop=st.session_state.selected_crop,
@@ -144,121 +257,192 @@ with col_upload:
         and is_visual_review_configured()
     )
 
-    # Check vision model readiness
     model_ready, model_err = (
         check_vision_model_status()
         if eligibility_check["can_run_cnn"]
         else (False, None)
     )
-    part_name_short = (
-        "Plant"
-        if st.session_state.plant_part == PLANT_PART_CHOICES[0]
-        else st.session_state.plant_part.split(" ", 1)[-1].split("/")[0].strip()
-    )
 
-    # Compact Vision Model Status Indicator
     if not eligibility_check["can_run_cnn"]:
         if st.session_state.plant_part == PLANT_PART_CHOICES[0]:
-            st.caption("Select the plant part shown in your photo to continue.")
-        elif visual_review_available:
-            st.caption("Optional photo observations are available with your consent.")
+            st.caption("Required: select the Plant Part / Organ shown in your photo.")
         else:
-            st.caption("Describe visible changes for a preliminary assessment.")
+            st.caption("Preliminary visual assessment mode (outside leaf disease model scope). Symptom description is optional.")
     elif model_ready:
         st.markdown(
             """
-            <div style="display:inline-flex;align-items:center;gap:6px;background:rgba(226,247,228,0.75);border:1px solid rgba(45,90,39,0.22);border-radius:6px;padding:3px 10px;font-size:0.82rem;font-weight:600;color:#1B3D26;margin-bottom:12px;">
+            <div style="display:inline-flex;align-items:center;gap:6px;background:rgba(226,247,228,0.75);border:1px solid rgba(45,90,39,0.22);border-radius:6px;padding:3px 10px;font-size:0.82rem;font-weight:600;color:#1B3D26;margin:4px 0 10px 0;">
                 <span style="color:#2D5A27;font-size:0.9rem;font-weight:700;">✓</span>
-                <span>Leaf photo diagnosis available</span>
+                <span>Leaf disease classifier ready</span>
             </div>
             """,
             unsafe_allow_html=True,
         )
     else:
-        st.markdown(
-            """
-            <div style="display:inline-flex;align-items:center;gap:6px;background:rgba(254,226,226,0.75);border:1px solid rgba(153,27,27,0.22);border-radius:6px;padding:3px 10px;font-size:0.82rem;font-weight:600;color:#991B1B;margin-bottom:12px;">
-                <span style="font-size:0.85rem;">⚠️</span>
-                <span>Leaf diagnosis temporarily unavailable</span>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        render_alert_box(
+            f"Leaf vision model is unavailable: {model_err or 'Model weights could not be loaded.'}",
+            tone="warn",
         )
-        if model_err:
-            st.caption("Please try again later or describe the symptoms below.")
+        setup_info = get_model_setup_details()
+        if setup_info.get("missing_files"):
+            missing_lines = "; ".join(
+                f"{item['file']} (run `{item['command']}`)"
+                for item in setup_info["missing_files"]
+            )
+            st.caption(f"Missing model file(s): {missing_lines}")
 
-    # 2. Upload Photo Card
+    # Stage 2: Upload Plant Photo(s)
     st.markdown(
         f"""
-        <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.4rem;box-shadow:0 4px 16px rgba(0,0,0,0.03);">
-            <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.25rem;color:#1B3D26;margin-bottom:4px;">2. Upload a Plant Photo</div>
-            <div style="font-size:0.85rem;color:#5E6057;margin-bottom:12px;">Leaves, fruit, vegetables, stems, roots, flowers, seedlings, or whole plants (JPEG, PNG, WebP · max 8 MiB).</div>
+        <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.2rem 1.4rem;box-shadow:0 4px 16px rgba(0,0,0,0.03);margin-top:6px;">
+            <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.22rem;color:#1B3D26;margin-bottom:4px;">2. Upload Plant Photo(s)</div>
+            <div style="font-size:0.85rem;color:#5E6057;">Upload one or more photos (leaf, fruit, vegetable body, stem, root, flower, seed, or whole plant · JPG, JPEG, PNG, WEBP · max {MAX_UPLOAD_SIZE_MB} MiB each).</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    uploaded_file = st.file_uploader(
-        f"Choose {part_name_short.lower()} image",
+    uploaded_raw = st.file_uploader(
+        "Choose plant image",
         type=["jpg", "jpeg", "png", "webp"],
+        accept_multiple_files=True,
+        key=f"crop_doctor_uploader_{st.session_state.uploader_nonce}",
         label_visibility="collapsed",
     )
 
-    if uploaded_file is not None:
-        is_valid, err_msg = validate_image_upload(uploaded_file)
-        if not is_valid:
-            render_alert_box(err_msg, tone="danger")
-        else:
-            pil_img, load_err = load_image_safely(uploaded_file.getvalue())
-            if load_err:
-                render_alert_box(load_err, tone="danger")
+    uploaded_files = (
+        uploaded_raw
+        if isinstance(uploaded_raw, list)
+        else ([uploaded_raw] if uploaded_raw is not None else [])
+    )
+
+    upload_error: str | None = None
+    if uploaded_files:
+        new_sig = tuple(
+            (
+                getattr(f, "name", ""),
+                getattr(f, "size", None),
+                getattr(f, "file_id", None),
+            )
+            for f in uploaded_files
+        )
+        if st.session_state.crop_file_sig != new_sig or not st.session_state.crop_images:
+            loaded_imgs: list[Image.Image] = []
+            loaded_names: list[str] = []
+            for f in uploaded_files:
+                is_valid, err_msg = validate_image_upload(f)
+                if not is_valid:
+                    upload_error = f"{getattr(f, 'name', 'File')}: {err_msg}"
+                    break
+                raw_bytes = f.getvalue()
+                if not raw_bytes:
+                    upload_error = f"{getattr(f, 'name', 'File')}: Uploaded image file is empty."
+                    break
+                if len(raw_bytes) > MAX_UPLOAD_SIZE_BYTES:
+                    upload_error = f"{getattr(f, 'name', 'File')}: Image size exceeds {MAX_UPLOAD_SIZE_MB} MiB limit."
+                    break
+                pil_img, load_err = load_image_safely(raw_bytes)
+                if load_err or pil_img is None:
+                    upload_error = f"{getattr(f, 'name', 'File')}: {load_err or 'Unable to decode image.'}"
+                    break
+                loaded_imgs.append(pil_img)
+                loaded_names.append(getattr(f, "name", "Uploaded image"))
+
+            if upload_error:
+                st.session_state.crop_image = None
+                st.session_state.crop_images = []
+                st.session_state.crop_filename = None
+                st.session_state.crop_filenames = []
+                st.session_state.crop_file_sig = None
+                st.session_state.crop_from_uploader = False
+                st.session_state.diagnosis_result = None
+                st.session_state.gradcam_result = None
+                render_alert_box(upload_error, tone="danger")
             else:
-                if st.session_state.crop_filename != uploaded_file.name:
-                    st.session_state.crop_image = pil_img
-                    st.session_state.crop_filename = uploaded_file.name
-                    st.session_state.diagnosis_result = None
-                    st.session_state.gradcam_result = None
+                st.session_state.crop_images = loaded_imgs
+                st.session_state.crop_filenames = loaded_names
+                st.session_state.crop_image = loaded_imgs[0]
+                st.session_state.crop_filename = loaded_names[0]
+                st.session_state.crop_file_sig = new_sig
+                st.session_state.crop_from_uploader = True
+                st.session_state.diagnosis_result = None
+                st.session_state.gradcam_result = None
+    elif st.session_state.crop_from_uploader:
+        st.session_state.crop_image = None
+        st.session_state.crop_images = []
+        st.session_state.crop_filename = None
+        st.session_state.crop_filenames = []
+        st.session_state.crop_file_sig = None
+        st.session_state.crop_from_uploader = False
+        st.session_state.diagnosis_result = None
+        st.session_state.gradcam_result = None
+
+    # Sync single-image session state overrides (e.g. programmatic tests)
+    active_images: list[Image.Image] = (
+        list(st.session_state.crop_images)
+        if st.session_state.crop_images
+        else ([st.session_state.crop_image] if st.session_state.crop_image is not None else [])
+    )
+    active_filenames: list[str] = (
+        list(st.session_state.crop_filenames)
+        if st.session_state.crop_filenames
+        else ([st.session_state.crop_filename or "Uploaded Image"] if active_images else [])
+    )
 
     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
-    # 3. Symptom text input
+    # Stage 3: Symptom text input (optional)
     st.markdown(
         """
-        <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.4rem;box-shadow:0 4px 16px rgba(0,0,0,0.03);">
-            <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.25rem;color:#1B3D26;margin-bottom:4px;">3. Describe Field Symptoms (Optional)</div>
-            <div style="font-size:0.85rem;color:#5E6057;margin-bottom:10px;">Mention noticeable traits such as discoloration, rot spots, wilting, curling, lesions, or stunted growth.</div>
+        <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.2rem 1.4rem;box-shadow:0 4px 16px rgba(0,0,0,0.03);">
+            <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.22rem;color:#1B3D26;margin-bottom:4px;">3. Describe Visible Symptoms (Optional)</div>
+            <div style="font-size:0.85rem;color:#5E6057;">Mention noticeable traits such as dark spots, sunken fruit marks, yellowing, wilting, curling, or insect damage.</div>
         </div>
         """,
         unsafe_allow_html=True,
-    )
-
-    symptom_placeholder = (
-        "Describe what is visible: colour, shape and location of marks; whether they are sunken, soft or spreading; and any changes to leaves."
     )
 
     symptom_text = st.text_area(
         "Field symptoms",
-        placeholder=symptom_placeholder,
-        height=100,
+        placeholder="e.g., Dark sunken patches on ripening tomato fruit and yellowing/damaged lower leaves.",
+        height=95,
+        key="symptom_text_input",
         label_visibility="collapsed",
     )
+
     use_ai_visual_review = False
     if (
-        st.session_state.crop_image is not None
+        active_images
         and st.session_state.plant_part != PLANT_PART_CHOICES[0]
         and not eligibility_check["can_run_cnn"]
+        and visual_review_available
     ):
-        if visual_review_available:
-            use_ai_visual_review = st.checkbox(
-                "Optional AI photo review (the image will be sent to Google for analysis)",
-                value=False,
-                help="Only directly visible features are requested. The result is preliminary and is not a disease diagnosis.",
+        use_ai_visual_review = st.checkbox(
+            "Optional AI photo review (sends photo for visible-feature description only)",
+            value=False,
+            help="Requests only visible surface descriptions. Not a confirmed diagnosis.",
+        )
+
+    plant_part_selected = st.session_state.plant_part != PLANT_PART_CHOICES[0]
+    has_valid_image = bool(active_images) and upload_error is None
+    has_symptoms = bool((symptom_text or "").strip())
+
+    if not upload_error:
+        if not plant_part_selected and (has_valid_image or has_symptoms):
+            render_alert_box(
+                "Please select a Plant Part / Organ above before running the assessment.",
+                tone="warn",
             )
-        else:
+        elif not has_valid_image and not has_symptoms:
             st.caption(
-                "Automatic visual review is unavailable for this plant part. "
-                "Describe visible changes above for a more useful assessment."
+                "Upload a plant photo (or enter symptoms) and select a Plant Part / Organ to enable assessment."
             )
+
+    disable_assess = (
+        bool(upload_error)
+        or not plant_part_selected
+        or not (has_valid_image or has_symptoms)
+    )
 
     col_btn1, col_btn2 = st.columns([1.5, 1])
     with col_btn1:
@@ -266,52 +450,57 @@ with col_upload:
             "🩺 Assess Plant Photo",
             type="primary",
             use_container_width=True,
-            disabled=(
-                st.session_state.crop_image is not None
-                and st.session_state.plant_part == PLANT_PART_CHOICES[0]
-            ),
+            disabled=disable_assess,
         )
     with col_btn2:
         if st.button("↺ Reset All", use_container_width=True):
-            st.session_state.crop_image = None
-            st.session_state.crop_filename = None
-            st.session_state.plant_part = PLANT_PART_CHOICES[0]
-            st.session_state.selected_crop = SUPPORTED_CROP_LIST[0]
-            st.session_state.diagnosis_result = None
-            st.session_state.gradcam_result = None
+            st.session_state.crop_doctor_reset_pending = True
             st.rerun()
 
+# Stage 4: Review Image & Detection Preview
 with col_preview:
-    if st.session_state.crop_image is not None:
-        img_w, img_h = st.session_state.crop_image.size
+    part_name_short = (
+        "Plant"
+        if st.session_state.plant_part == PLANT_PART_CHOICES[0]
+        else st.session_state.plant_part.split(" ", 1)[-1].split("/")[0].strip()
+    )
+    if active_images:
+        img_w, img_h = active_images[0].size
+        count_badge = f" · {len(active_images)} photos" if len(active_images) > 1 else ""
         st.markdown(
             f"""
             <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.1rem 1.3rem;box-shadow:0 4px 16px rgba(0,0,0,0.03);margin-bottom:10px;">
-                <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.25rem;color:#1B3D26;margin-bottom:2px;">{part_name_short} Preview</div>
-                <div style="font-size:0.83rem;color:#5E6057;">Selected: <b>{st.session_state.crop_filename or 'Uploaded Image'}</b> · {img_w} × {img_h} px · {st.session_state.plant_part}</div>
+                <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.22rem;color:#1B3D26;margin-bottom:2px;">Image Preview{count_badge}</div>
+                <div style="font-size:0.83rem;color:#5E6057;">Primary: <b>{active_filenames[0]}</b> · {img_w} × {img_h} px · {st.session_state.plant_part}</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
-        display_img = resize_thumbnail(st.session_state.crop_image, max_dim=600)
         st.image(
-            display_img,
+            resize_thumbnail(active_images[0], max_dim=640),
             use_container_width=True,
         )
+        if len(active_images) > 1:
+            thumb_cols = st.columns(min(4, len(active_images) - 1))
+            for idx, (extra_img, extra_name) in enumerate(zip(active_images[1:], active_filenames[1:])):
+                with thumb_cols[idx % len(thumb_cols)]:
+                    st.image(
+                        resize_thumbnail(extra_img, max_dim=280),
+                        caption=extra_name,
+                        use_container_width=True,
+                    )
     else:
         icon_map = {
             "leaf": "🍃",
             "fruit": "🍎",
             "vegetable": "🥔",
-            "tuber": "🥔",
-            "field": "🌾",
-            "whole": "🪴",
-            "stem": "🪴",
+            "stem": "🌿",
             "root": "🌱",
             "flower": "🌼",
-            "seedling": "🌱",
+            "seed": "🌾",
+            "whole": "🪴",
         }
-        chosen_icon = "🍃"
+        chosen_icon = "🌿"
         for k, v in icon_map.items():
             if k in st.session_state.plant_part.lower():
                 chosen_icon = v
@@ -319,152 +508,223 @@ with col_preview:
         st.markdown(
             f"""
             <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.4rem;box-shadow:0 4px 16px rgba(0,0,0,0.03);">
-                <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.25rem;color:#1B3D26;margin-bottom:12px;">{part_name_short} Preview</div>
-                <div style="border:1.5px dashed rgba(27,61,38,0.18);border-radius:10px;padding:2.2rem 1rem;background:rgba(247,245,238,0.45);text-align:center;display:flex;flex-direction:column;align-items:center;justify-content:center;">
-                    <div style="font-size:2rem;margin-bottom:6px;line-height:1;">{chosen_icon}</div>
-                    <div style="font-weight:600;font-size:0.95rem;color:#1B3D26;margin-bottom:4px;">No {part_name_short} Image Selected</div>
-                    <div style="font-size:0.84rem;color:#5E6057;">Upload a clear photo of your plant to preview and diagnose.</div>
+                <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.22rem;color:#1B3D26;margin-bottom:12px;">{part_name_short} Preview</div>
+                <div style="border:1.5px dashed rgba(27,61,38,0.18);border-radius:10px;padding:2.4rem 1rem;background:rgba(247,245,238,0.55);text-align:center;">
+                    <div style="font-size:2.1rem;margin-bottom:6px;line-height:1;">{chosen_icon}</div>
+                    <div style="font-weight:600;font-size:0.95rem;color:#1B3D26;margin-bottom:4px;">No Plant Photo Uploaded Yet</div>
+                    <div style="font-size:0.84rem;color:#5E6057;">Upload JPG, PNG, or WEBP photos on the left to preview and assess.</div>
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-# Run Inference
+# Stage 5: Run Assessment
 if run_btn:
-    if st.session_state.crop_image is None and not symptom_text.strip():
-        render_alert_box("Please upload an image or provide symptom descriptions to run diagnostic analysis.", tone="warn")
+    if upload_error:
+        render_alert_box(upload_error, tone="danger")
+    elif not plant_part_selected:
+        render_alert_box("Please select a Plant Part / Organ before running the assessment.", tone="warn")
+    elif not active_images and not has_symptoms:
+        render_alert_box("Please upload an image or describe visible symptoms to run assessment.", tone="warn")
     else:
-        with st.spinner("Preparing your plant assessment..."):
+        with st.spinner("Analyzing plant photo(s) and preparing your Plant Health Assessment..."):
             try:
                 res = run_crop_diagnosis(
-                    image=st.session_state.crop_image,
+                    image=active_images[0] if active_images else None,
+                    images=active_images,
                     symptom_text=symptom_text,
                     plant_part=st.session_state.plant_part,
                     crop=st.session_state.selected_crop,
                     use_ai_visual_review=use_ai_visual_review,
+                    plant_category=st.session_state.plant_category,
+                    variety=variety_input,
+                    growth_stage=growth_stage,
+                    location=location_input,
                 )
                 st.session_state.diagnosis_result = res
                 st.session_state.gradcam_result = None
             except Exception as exc:
-                render_alert_box(f"Diagnosis failed: {exc}", tone="danger")
+                logger.exception("Crop Doctor assessment failed")
+                render_alert_box(f"Assessment failed: {exc}", tone="danger")
 
-# Display Diagnostic Results
+# Stage 6: Client-Friendly 7-Section Crop Doctor Report
 diag = st.session_state.diagnosis_result
 if diag is not None and diag.get("assessment_report"):
     report = diag["assessment_report"]
     img_res = diag.get("image_result")
     symp_res = diag.get("symptom_result")
+    combined = diag.get("combined", {})
 
-    render_section_title("Crop Doctor Report", icon="🌿")
-    summary_col, image_col = st.columns([1.1, 0.9], gap="medium")
+    render_section_title("Crop Doctor — Plant Health Assessment", icon="🌿")
+
     if img_res and img_res.get("error"):
         render_alert_box(
-            "Leaf diagnosis could not be completed. Try another clear leaf photo or describe the symptoms.",
+            f"Leaf image classification failed: {img_res['error']}",
+            tone="danger",
+        )
+    if diag.get("leaf_warning"):
+        render_alert_box(diag["leaf_warning"], tone="warn")
+    if report.get("visual_review_error"):
+        render_alert_box(
+            "Optional AI photo review could not be reached; local image observations are shown below.",
             tone="warn",
         )
-    with summary_col:
-        st.caption(report.get("status", "Assessment"))
-        st.subheader("What We Observed")
-        st.write(
-            f"**Crop:** {report.get('crop') or 'Not identified'} "
-            f"({report.get('crop_basis') or 'Not identified'})"
-        )
-        st.write(f"**Plant part:** {report.get('plant_part') or 'Not identified'}")
-        st.write(f"**Assessment type:** {report.get('assessment_type')}")
-        if report.get("visible_symptoms"):
-            st.write(report["visible_symptoms"])
-        if report.get("image_quality"):
-            quality_issues = report["image_quality"].get("issues", [])
-            if quality_issues:
-                st.caption("Photo note: " + " ".join(quality_issues))
-            st.caption(
-                f"Photo size: {report['image_quality']['width']} × "
-                f"{report['image_quality']['height']} pixels"
+
+    # 1. Assessment Overview
+    st.markdown("### 1. Assessment Overview")
+    ov_col1, ov_col2 = st.columns([1.15, 0.85], gap="medium")
+
+    with ov_col1:
+        k1, k2, k3 = st.columns(3)
+        with k1:
+            render_metric_card(
+                label="Crop",
+                value=report.get("crop") or "Not identified",
+                subtext=report.get("crop_basis") or "Context",
+                border_color="#1B3D26",
             )
-        if report.get("reported_symptoms"):
-            st.write(f"**You described:** {report['reported_symptoms']}")
-        if report.get("observed_plant_parts"):
-            st.write(
-                "**Visible plant parts:** "
-                + ", ".join(report["observed_plant_parts"])
+        with k2:
+            render_metric_card(
+                label="Plant Part",
+                value=report.get("plant_part") or "Not selected",
+                subtext=report.get("visual_part_clue") or "Submitted specimen",
+                border_color="#2D5A27",
             )
-        if report.get("visual_review_error"):
-            render_alert_box(
-                (
-                    "Photo review was unavailable. Your written description is shown below."
-                    if report.get("reported_symptoms")
-                    else "Photo review was unavailable. No visual observations were generated; try again or describe what you see."
-                ),
-                tone="warn",
+        with k3:
+            sev_level = (report.get("severity") or {}).get("level", "Undetermined")
+            sev_color = (
+                "#166534" if sev_level in ("None (healthy)", "Low")
+                else "#D97706" if sev_level == "Moderate"
+                else "#B91C1C" if sev_level == "High"
+                else "#5E6057"
             )
-        st.subheader("Assessment Findings")
-        model_findings = report.get("model_findings")
-        if model_findings:
-            st.write(
-                f"**Leaf model suggestion:** {model_findings['label']}"
-            )
-            st.write(
-                f"**CNN output score:** {model_findings['score'] * 100:.1f}% "
-                "(not calibrated disease certainty)"
-            )
-            st.caption(model_findings["scope"])
-        elif report.get("visible_symptoms"):
-            st.caption(
-                "Visible observations are not a disease diagnosis. No validated model covers this image category."
+            render_metric_card(
+                label="Severity",
+                value=sev_level,
+                subtext=report.get("status") or "Assessment",
+                border_color=sev_color,
             )
 
-        st.subheader("Possible Causes")
-        if report.get("possible_causes"):
-            for cause in report["possible_causes"]:
-                st.write(f"- {cause['name']}: {cause['why_it_may_fit']}")
-        else:
-            st.write(report.get("cause_note") or "There is not enough evidence to suggest a cause.")
+        meta_parts = [f"**Assessment date:** {report.get('assessment_date')}"]
+        meta_parts.append(f"**Assessment type:** {report.get('assessment_type')}")
+        if report.get("variety"):
+            meta_parts.append(f"**Variety:** {report['variety']}")
+        if report.get("growth_stage"):
+            meta_parts.append(f"**Growth stage:** {report['growth_stage']}")
+        if report.get("location"):
+            meta_parts.append(f"**Location:** {report['location']}")
+        if report.get("model_used"):
+            meta_parts.append(f"**Leaf model:** {report['model_used']}")
+        st.markdown(" · ".join(meta_parts))
 
-        st.subheader("Recommended Next Steps")
-        for action in report.get("next_steps", []):
-            st.write(f"- {action}")
-
-        st.subheader("When to Get Further Help")
-        st.write(report.get("further_help"))
-        if report.get("preliminary_note"):
-            st.caption(report["preliminary_note"])
-        st.subheader("References")
-        references = report.get("references", [])
-        if references:
-            for reference in references:
-                st.markdown(f"- [{reference['title']}]({reference['url']})")
-        else:
-            st.caption("No crop-specific reference was used to generate this assessment.")
-
-    with image_col:
-        if st.session_state.crop_image is not None:
+    with ov_col2:
+        annotated_img = report.get("annotated_image")
+        if annotated_img is not None:
             st.image(
-                resize_thumbnail(st.session_state.crop_image, max_dim=700),
-                caption=st.session_state.crop_filename or "Uploaded plant photo",
+                annotated_img,
+                caption="Detected dark/discolored regions highlighted for review",
+                use_container_width=True,
+            )
+        elif active_images:
+            st.image(
+                resize_thumbnail(active_images[0], max_dim=640),
+                caption=active_filenames[0],
                 use_container_width=True,
             )
 
+    # 2. What We Observed
+    st.markdown("### 2. What We Observed")
+    obs_col1, obs_col2 = st.columns([1.1, 0.9], gap="medium")
+    with obs_col1:
+        observed_items = report.get("observed_items") or []
+        if observed_items:
+            for item in observed_items:
+                st.write(f"- {item}")
+        elif report.get("visible_symptoms"):
+            st.write(report["visible_symptoms"])
+
+        if report.get("reported_symptoms"):
+            st.write(f"**You described:** {report['reported_symptoms']}")
+
+        if report.get("observed_plant_parts"):
+            st.write("**Visible plant parts:** " + ", ".join(report["observed_plant_parts"]))
+
+        iq = report.get("image_quality")
+        if iq:
+            if iq.get("issues"):
+                st.caption("Photo note: " + " ".join(iq["issues"]))
+            st.caption(f"Image resolution inspected: {iq['width']} × {iq['height']} px")
+
+    with obs_col2:
+        vis_fig = plot_visual_observations_chart(report.get("visual_signals") or {})
+        if vis_fig is not None:
+            st.plotly_chart(vis_fig, use_container_width=True)
+
+    # 3. AI Assessment
+    st.markdown("### 3. AI Assessment")
+    model_findings = report.get("model_findings")
+    if model_findings and not report.get("is_preliminary"):
+        ai_col1, ai_col2 = st.columns([1.05, 0.95], gap="medium")
+        with ai_col1:
+            st.markdown(
+                f"""
+                <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-left:4px solid #1B3D26;border-radius:12px;padding:1.2rem;box-shadow:0 3px 12px rgba(0,0,0,0.03);">
+                    <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.06em;color:#2D5A27;font-weight:700;margin-bottom:4px;">Model-Supported Leaf Assessment (Preliminary)</div>
+                    <div style="font-size:1.2rem;font-weight:700;color:#1B3D26;margin-bottom:6px;">{model_findings['label']}</div>
+                    <div style="font-size:0.9rem;color:#2A2A26;margin-bottom:8px;"><b>Model output score:</b> {model_findings['score'] * 100:.1f}% <span style="color:#5E6057;">(not laboratory confirmation)</span></div>
+                    <p style="font-size:0.93rem;line-height:1.55;color:#1C241B;margin:0;">{report.get('explanation_text') or ''}</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            render_confidence_bar(model_findings["score"], threshold=CONFIDENCE_THRESHOLD)
+            if combined.get("disagreement_note"):
+                render_alert_box(combined["disagreement_note"], tone="warn")
+        with ai_col2:
+            if model_findings.get("top_predictions"):
+                st.plotly_chart(
+                    plot_top_predictions(model_findings["top_predictions"]),
+                    use_container_width=True,
+                )
+    elif model_findings and report.get("is_preliminary"):
+        # Crop disagreement between selected crop and leaf CNN
+        render_alert_box(
+            f"Crop mismatch: {report.get('cause_note')}",
+            tone="warn",
+        )
+        st.write(
+            f"**Leaf model output (unconfirmed):** {model_findings['label']} "
+            f"({model_findings['score'] * 100:.1f}% model score)"
+        )
+    else:
+        st.markdown(
+            f"""
+            <div style="background:#FFFDF7;border:1px solid #FDE68A;border-left:4px solid #D97706;border-radius:12px;padding:1.1rem 1.3rem;margin-bottom:10px;">
+                <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.06em;color:#92400E;font-weight:700;margin-bottom:4px;">Preliminary Assessment (Outside Leaf Classifier Scope)</div>
+                <p style="font-size:0.93rem;line-height:1.55;color:#2A2A26;margin:0;">{report.get('explanation_text')}</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     if symp_res and not symp_res.get("error"):
-        with st.expander("Separate symptom-description model result"):
+        with st.expander("Separate symptom-text classifier indicator"):
             st.write(
-                f"{symp_res.get('pretty_label')} — "
-                f"{symp_res.get('confidence', 0.0) * 100:.1f}% model score"
+                f"**Text indicator:** {symp_res.get('pretty_label')} "
+                f"({symp_res.get('confidence', 0.0) * 100:.1f}% text model score)"
             )
             st.caption(
-                "Text-only model suggestion—not a photo diagnosis or confirmed cause. "
-                "The score is the classifier's output, not calibrated disease certainty."
+                "Derived only from your written symptom note—not an image diagnosis or confirmed cause."
             )
-    elif symp_res and symp_res.get("error"):
-        st.caption("Symptom-text analysis was unavailable; any photo observations are shown separately.")
 
     if (
-        st.session_state.crop_image is not None
+        active_images
         and img_res
         and not img_res.get("error")
-        and diag.get("eligibility", {}).get("can_run_cnn")
+        and not report.get("is_preliminary")
     ):
-        with st.expander("View leaf model visual explanation"):
+        with st.expander("View leaf model visual focus (Grad-CAM)"):
             cam_alpha = st.slider(
                 "Heatmap intensity",
                 min_value=0.1,
@@ -475,7 +735,7 @@ if diag is not None and diag.get("assessment_report"):
             if st.button("Generate visual explanation"):
                 with st.spinner("Creating visual explanation..."):
                     st.session_state.gradcam_result = generate_gradcam_explanation(
-                        image=st.session_state.crop_image,
+                        image=active_images[0],
                         target_label=img_res.get("label"),
                         alpha=cam_alpha,
                     )
@@ -487,281 +747,53 @@ if diag is not None and diag.get("assessment_report"):
                 for col, key, caption in zip(
                     cam_cols,
                     ("original_image", "heatmap_image", "overlay_image"),
-                    ("Original photo", "Heatmap", "Model overlay"),
+                    ("Original photo", "Activation heatmap", "Overlay"),
                 ):
                     with col:
                         st.image(gc[key], caption=caption, use_container_width=True)
 
-    with st.expander("Interactive 3D plant model"):
-        st.caption("Rotate and zoom the plant model for a general specimen view.")
-        render_3d_plant_scene(height=340, view_mode="plant", auto_rotate=False)
-
-# Legacy results are rendered only for pre-report session state.
-if diag is not None and not diag.get("assessment_report"):
-    render_alert_box(
-        "This saved report predates the current assessment format. Run the assessment again to refresh it.",
-        tone="info",
-    )
-    diag = None
-
-if diag is not None and not diag.get("assessment_report"):
-    render_section_title("Diagnostic Assessment & Findings", icon="🔬")
-
-    img_res = diag.get("image_result")
-    symp_res = diag.get("symptom_result")
-    combined = diag.get("combined", {})
-    explanation = diag.get("explanation", {})
-    recommendations = diag.get("recommendations", [])
-    leaf_warning = diag.get("leaf_warning")
-    eligibility = diag.get("eligibility", {})
-    can_run_cnn = eligibility.get("can_run_cnn", True)
-
-    if leaf_warning:
-        render_alert_box(leaf_warning, tone="warn")
-
-    if can_run_cnn:
-        # 1. Primary Diagnosis KPI Card for supported foliage CNN
-        col_kpi1, col_kpi2, col_kpi3, col_kpi4 = st.columns(4)
-
-        primary_label = "Uncertain Condition"
-        if img_res and img_res.get("pretty_label"):
-            primary_label = img_res["pretty_label"]
-        elif symp_res and symp_res.get("pretty_label"):
-            primary_label = symp_res["pretty_label"]
-
-        with col_kpi1:
-            render_metric_card(
-                label="Condition",
-                value=primary_label,
-                subtext="Primary classification",
-                border_color="#1B3D26",
-            )
-
-        with col_kpi2:
-            conf_val = combined.get("combined_confidence", 0.0)
-            render_metric_card(
-                label="Combined Confidence",
-                value=f"{conf_val * 100:.1f}%",
-                subtext=f"Band: {combined.get('confidence_band', 'Standard')}",
-                border_color="#2D5A27" if conf_val >= CONFIDENCE_THRESHOLD else "#C0392B",
-            )
-
-        with col_kpi3:
-            sev = combined.get("severity") or (img_res.get("severity") if img_res else None) or "Moderate"
-            render_metric_card(
-                label="Severity Rating",
-                value=sev,
-                subtext="Estimated field impact",
-                border_color="#92400E",
-            )
-
-        with col_kpi4:
-            category = (img_res.get("category") if img_res else None) or (symp_res.get("family") if symp_res else None) or "General"
-            render_metric_card(
-                label="Etiology / Family",
-                value=category.title(),
-                subtext=f"Signals: {combined.get('signals_used', 1)} active",
-                border_color="#166534",
-            )
-
-        # Confidence Threshold & Disagreement Check
-        render_confidence_bar(conf_val, threshold=CONFIDENCE_THRESHOLD)
-
-        if not combined.get("is_confident"):
-            render_alert_box(
-                combined.get("message")
-                or "Prediction uncertain. Combined confidence is below the 70% threshold. Treat this output as an advisory indicator only and consult an agronomist.",
-                tone="warn",
-            )
-
-        if combined.get("disagreement_note"):
-            render_alert_box(combined["disagreement_note"], tone="warn")
-
-        # Breakdown Columns: Predictions Chart & Detailed AI Explanation
-        col_breakdown1, col_breakdown2 = st.columns([1.1, 0.9], gap="medium")
-
-        with col_breakdown1:
-            if img_res and img_res.get("top_predictions"):
-                chart_fig = plot_top_predictions(img_res["top_predictions"])
-                st.plotly_chart(chart_fig, use_container_width=True)
-
-            if symp_res and not symp_res.get("error"):
-                st.markdown(
-                    f"""
-                    <div style="background:#FFF;border:1px solid rgba(27,61,38,0.12);border-radius:12px;padding:1rem 1.2rem;margin-top:10px;">
-                        <div style="font-weight:600;color:#1B3D26;font-size:0.95rem;">Symptom NLP Classifier Findings</div>
-                        <div style="font-size:0.88rem;color:#2A2A26;margin-top:4px;"><b>Detected Traits:</b> {", ".join(symp_res.get("detected_features", []) or ["None specifically flagged"])}</div>
-                        <div style="font-size:0.88rem;color:#2A2A26;margin-top:2px;"><b>Symptom Prediction:</b> {symp_res.get("pretty_label")} ({symp_res.get("confidence", 0.0)*100:.1f}%)</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-        with col_breakdown2:
+    # 4. Possible Causes
+    st.markdown("### 4. Possible Causes")
+    causes = report.get("possible_causes") or []
+    if causes:
+        for cause in causes:
             st.markdown(
-                f"""
-                <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-left:4px solid #1B3D26;border-radius:12px;padding:1.4rem;box-shadow:0 3px 12px rgba(0,0,0,0.03);">
-                    <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.25rem;color:#1B3D26;margin-bottom:6px;">Expert Explanation & Agronomic Summary</div>
-                    <div style="font-size:0.8rem;color:#5E6057;margin-bottom:10px;">
-                        {'Generated via Gemini 2.0 Flash' if explanation.get('used_ai') else 'Deterministic Offline Synthesis'}
-                    </div>
-                    <p style="font-size:0.95rem;line-height:1.6;color:#1C241B;margin:0;">{explanation.get('text', 'No explanation generated.')}</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
+                f"- **{cause['name']}** *({cause['likelihood']})* — {cause['why_it_may_fit']}"
             )
-
-            if recommendations:
-                st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-                st.markdown(
-                    """
-                    <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:12px;padding:1.2rem;">
-                        <div style="font-weight:700;color:#166534;font-size:0.95rem;margin-bottom:6px;">🌱 Recommended Field Actions</div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                for rec in recommendations:
-                    st.markdown(f"<div style='font-size:0.9rem;color:#14532D;margin-bottom:4px;'>• {rec}</div>", unsafe_allow_html=True)
-                st.markdown("</div>", unsafe_allow_html=True)
-
-        # Grad-CAM Visual Explainability Section (Side-by-side display)
-        if st.session_state.crop_image is not None and img_res and not img_res.get("error"):
-            render_section_title("Visual Explainability (Grad-CAM Activation Heatmap)", icon="🔍")
-            st.markdown(
-                "<p style='font-size:0.9rem;color:#5E6057;'>Grad-CAM isolates the specific receptive fields and lesion contours that influenced the MobileNetV2 neural network. Displayed directly alongside the original leaf image.</p>",
-                unsafe_allow_html=True,
-            )
-
-            col_cam_ctrl, col_cam_btn = st.columns([2, 1])
-            with col_cam_ctrl:
-                cam_alpha = st.slider("Heatmap Intensity Overlay (Alpha)", min_value=0.1, max_value=0.9, value=0.45, step=0.05)
-            with col_cam_btn:
-                st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
-                generate_cam = st.button("Generate Grad-CAM Heatmap", use_container_width=True)
-
-            if generate_cam or st.session_state.gradcam_result is not None:
-                if generate_cam:
-                    with st.spinner("Computing class activation gradients..."):
-                        target_lbl = img_res.get("label")
-                        st.session_state.gradcam_result = generate_gradcam_explanation(
-                            image=st.session_state.crop_image,
-                            target_label=target_lbl,
-                            alpha=cam_alpha,
-                        )
-
-                gc = st.session_state.gradcam_result
-                if gc and not gc.get("error"):
-                    col_g1, col_g2, col_g3 = st.columns(3)
-                    with col_g1:
-                        st.image(gc["original_image"], caption="1. Original Preprocessed Foliage", use_container_width=True)
-                    with col_g2:
-                        st.image(gc["heatmap_image"], caption="2. Grad-CAM Activation Heatmap", use_container_width=True)
-                    with col_g3:
-                        st.image(gc["overlay_image"], caption=f"3. Combined Diagnostic Overlay ({gc.get('explained_label', '')})", use_container_width=True)
-                elif gc and gc.get("error"):
-                    render_alert_box(gc["error"], tone="warn")
-
+        if report.get("cause_note"):
+            st.caption(report["cause_note"])
     else:
-        # 2. Transparent Scope & Capability Notice for Non-Foliar / Extended Crop inputs
-        st.markdown(
-            f"""
-            <div style="background:#FFFDF7;border:1px solid #FDE68A;border-left:5px solid #D97706;border-radius:14px;padding:1.4rem;box-shadow:0 3px 12px rgba(0,0,0,0.03);margin-bottom:1.4rem;">
-                <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
-                    <span style="font-size:1.4rem;">🛡️</span>
-                    <span style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.3rem;color:#92400E;font-weight:700;">
-                        {eligibility.get("notice_title") or "Model Diagnostic Scope Notice"}
-                    </span>
-                </div>
-                <p style="font-size:0.93rem;line-height:1.6;color:#78350F;margin:0 0 10px 0;">
-                    {eligibility.get("notice_text")}
-                </p>
-                <div style="background:rgba(254,243,199,0.7);border-radius:8px;padding:10px 14px;font-size:0.84rem;color:#92400E;line-height:1.55;">
-                    <b>Agricultural Safety Safeguard:</b> AgriVision's vision model is trained strictly on 38 PlantVillage leaf classes. The model was not trained on fruit bodies, tubers, whole plants, or field crops such as wheat, rice, or cotton. Forcibly running a leaf-disease model on these categories would produce false, dangerous classifications. Genuine multi-crop and multi-organ diagnosis requires separately trained vision models.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        st.write(report.get("cause_note") or "Not enough symptom evidence to suggest specific causes.")
 
-        # Show symptom NLP results if farmer provided symptom text
-        if symp_res and not symp_res.get("error"):
-            st.markdown(
-                f"""
-                <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:14px;padding:1.4rem;box-shadow:0 3px 12px rgba(0,0,0,0.03);margin-bottom:1.4rem;">
-                    <div style="font-family:'Playfair Display',Georgia,serif;font-style:italic;font-size:1.2rem;color:#1B3D26;margin-bottom:6px;">
-                        🌾 Symptom NLP Diagnostic Findings (Text-Based Advisory)
-                    </div>
-                    <div style="font-size:0.82rem;color:#5E6057;margin-bottom:12px;">Evaluated independently via Random Forest symptom classifier.</div>
-                    <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:12px;margin-bottom:12px;">
-                        <div style="background:#F7F5EE;padding:10px 12px;border-radius:8px;">
-                            <div style="font-size:0.75rem;color:#5E6057;text-transform:uppercase;">Predicted Condition</div>
-                            <div style="font-weight:700;color:#1B3D26;font-size:1rem;">{symp_res.get('pretty_label')}</div>
-                        </div>
-                        <div style="background:#F7F5EE;padding:10px 12px;border-radius:8px;">
-                            <div style="font-size:0.75rem;color:#5E6057;text-transform:uppercase;">NLP Confidence</div>
-                            <div style="font-weight:700;color:#166534;font-size:1rem;">{symp_res.get('confidence', 0.0)*100:.1f}%</div>
-                        </div>
-                        <div style="background:#F7F5EE;padding:10px 12px;border-radius:8px;">
-                            <div style="font-size:0.75rem;color:#5E6057;text-transform:uppercase;">Severity</div>
-                            <div style="font-weight:700;color:#92400E;font-size:1rem;">{symp_res.get('severity', 'Moderate')}</div>
-                        </div>
-                    </div>
-                    <div style="font-size:0.9rem;color:#2A2A26;line-height:1.5;">
-                        <b>Detected Symptoms:</b> {", ".join(symp_res.get('detected_features', []) or ["General indicators"])}<br/>
-                        <b>Agronomic Advice:</b> {symp_res.get('advice', 'Consult a local agronomist.')}
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+    # 5. Severity and Risk
+    st.markdown("### 5. Severity and Risk")
+    sev_info = report.get("severity") or {}
+    sev_col1, sev_col2 = st.columns([1.15, 0.85], gap="medium")
+    with sev_col1:
+        st.write(f"**Severity level:** {sev_info.get('level', 'Undetermined')}")
+        if sev_info.get("reason"):
+            st.write(f"**Basis:** {sev_info['reason']}")
+        if sev_info.get("limitations"):
+            st.caption(f"Limitations: {sev_info['limitations']}")
+    with sev_col2:
+        sev_fig = plot_severity_gauge(sev_info.get("level", ""))
+        if sev_fig is not None:
+            st.plotly_chart(sev_fig, use_container_width=True)
 
-        # Show educational pathology guide
-        guide = eligibility.get("guide")
-        if guide:
-            render_section_title(f"Agronomic Pathology Guide · {guide.get('title', 'Field Guidance')}", icon="📖")
-            col_ed1, col_ed2 = st.columns([1.1, 0.9], gap="medium")
+    # 6. Recommended Next Steps
+    st.markdown("### 6. Recommended Next Steps")
+    for step in report.get("next_steps") or []:
+        st.write(f"- {step}")
 
-            with col_ed1:
-                st.markdown(
-                    """
-                    <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-radius:12px;padding:1.3rem;box-shadow:0 3px 12px rgba(0,0,0,0.03);">
-                        <div style="font-weight:700;color:#1B3D26;font-size:1rem;margin-bottom:10px;">Common Conditions & Visual Symptoms</div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                for cond in guide.get("common_conditions", []):
-                    st.markdown(f"<div style='font-size:0.88rem;color:#2A2A26;margin-bottom:8px;line-height:1.55;'>• {cond}</div>", unsafe_allow_html=True)
-                st.markdown("</div>", unsafe_allow_html=True)
+    # 7. When to Get Expert Help
+    st.markdown("### 7. When to Get Expert Help")
+    st.write(report.get("further_help"))
+    if report.get("preliminary_note"):
+        st.caption(report["preliminary_note"])
 
-            with col_ed2:
-                st.markdown(
-                    """
-                    <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:12px;padding:1.3rem;">
-                        <div style="font-weight:700;color:#166534;font-size:1rem;margin-bottom:10px;">🌱 Recommended Field & Scouting Actions</div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                for act in guide.get("field_actions", []):
-                    st.markdown(f"<div style='font-size:0.88rem;color:#14532D;margin-bottom:8px;line-height:1.55;'>• {act}</div>", unsafe_allow_html=True)
-                st.markdown("</div>", unsafe_allow_html=True)
-
-    # Interactive 3D Specimen Inspection View
-    with st.expander("🌿 Interactive 3D Plant Specimen Inspection (Rotate & Zoom)"):
-        st.markdown(
-            "<p style='font-size:0.85rem;color:#5E6057;'>Inspect an interactive 3D model of plant foliage structure. Drag to rotate 360°, scroll to zoom in on upper or lower leaf tiers.</p>",
-            unsafe_allow_html=True,
-        )
-        render_3d_plant_scene(height=340, view_mode="plant", auto_rotate=False)
-
-    # Agricultural Uncertainty Disclaimer
-    st.markdown("<div style='height: 20px;'></div>", unsafe_allow_html=True)
-    st.markdown(
-        """
-        <div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:10px;padding:0.9rem 1.2rem;font-size:0.85rem;color:#92400E;line-height:1.5;">
-            <b>⚠️ Agricultural Advisory Notice:</b> Crop Doctor's machine learning outputs are intended as decision-support heuristics and should never be treated as guaranteed legal or chemical determinations. Always inspect live plants in person, monitor field progression, and confirm chemical interventions with your local Krishi Vigyan Kendra (KVK) or certified agricultural extension officer.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    flow_fig = plot_diagnostic_flow(report.get("flow_steps") or [])
+    if flow_fig is not None:
+        with st.expander("View Assessment Process Flow"):
+            st.plotly_chart(flow_fig, use_container_width=True)
 
 render_footer()

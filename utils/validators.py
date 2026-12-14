@@ -20,15 +20,25 @@ def validate_image_upload(file: Any) -> Tuple[bool, Optional[str]]:
     
     # Check size
     size = getattr(file, "size", None)
+    if size is not None and size <= 0:
+        return False, "The uploaded image file is empty. Please upload a valid JPEG, PNG, or WebP image."
     if size is not None and size > MAX_UPLOAD_SIZE_BYTES:
         return False, f"Image size exceeds {MAX_UPLOAD_SIZE_MB} MiB limit. Please upload a smaller photo."
     
     # Check mime type and extension
     name = getattr(file, "name", "")
-    type_ = getattr(file, "type", "")
+    type_ = (getattr(file, "type", "") or "").lower()
     valid_exts = (".jpg", ".jpeg", ".png", ".webp")
+    valid_mime_types = {
+        "image/jpeg",
+        "image/jpg",
+        "image/pjpeg",
+        "image/png",
+        "image/x-png",
+        "image/webp",
+    }
     has_valid_ext = any(name.lower().endswith(ext) for ext in valid_exts)
-    has_valid_type = not type_ or type_.startswith("image/")
+    has_valid_type = not type_ or type_ in valid_mime_types
     if not (has_valid_ext and has_valid_type):
         return False, "Unsupported file format. Please upload a JPEG, PNG, or WebP image."
     

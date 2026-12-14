@@ -84,33 +84,97 @@ EXTENDED_AGRICULTURAL_CROPS: List[str] = [
     "Pulses",
     "Mango",
     "Banana",
+    "Papaya",
+    "Guava",
     "Onion",
-    "Eggplant (Brinjal)",
+    "Brinjal (Eggplant)",
     "Chilli",
-    "Cucumber",
     "Cabbage",
+    "Cauliflower",
+    "Cucumber",
     "Other / General Crop",
 ]
+
+CROP_CATEGORIES: Dict[str, List[str]] = {
+    "Field Crops": [
+        "Wheat",
+        "Rice",
+        "Corn (Maize)",
+        "Cotton",
+        "Sugarcane",
+        "Soybean",
+        "Pulses",
+        "Other Field Crop",
+    ],
+    "Vegetables": [
+        "Tomato",
+        "Potato",
+        "Brinjal (Eggplant)",
+        "Chilli",
+        "Pepper (Bell)",
+        "Onion",
+        "Cabbage",
+        "Cauliflower",
+        "Cucumber",
+        "Other Vegetable",
+    ],
+    "Fruits": [
+        "Mango",
+        "Banana",
+        "Apple",
+        "Orange (Citrus)",
+        "Grape",
+        "Papaya",
+        "Guava",
+        "Blueberry",
+        "Cherry",
+        "Peach",
+        "Raspberry",
+        "Squash",
+        "Strawberry",
+        "Other Fruit",
+    ],
+}
 
 PLANT_PART_OPTIONS: List[str] = [
     "🍃 Leaf / Foliage",
     "🍎 Fruit",
-    "🥔 Vegetable / Tuber",
-    "🌾 Field Crop",
-    "🪴 Stem",
+    "🥔 Vegetable body",
+    "🌿 Stem",
     "🌱 Root",
     "🌼 Flower",
-    "🌱 Seedling",
-    "🪴 Whole Plant",
-    "❔ Other / Not sure",
+    "🌾 Seed",
+    "🪴 Whole plant",
 ]
+
+MODEL_CAPABILITY_REGISTRY: Dict[str, Dict[str, Any]] = {
+    "leaf_disease_cnn": {
+        "name": "PlantVillage Leaf Disease Classifier (MobileNetV2)",
+        "supported_parts": ("Leaf",),
+        "supported_crops": tuple(VERIFIED_VISION_CROPS.keys()),
+        "num_classes": NUM_CLASSES,
+        "checkpoints": ("agrivision_cnn.pth", "mobilenetv2_plant.pth"),
+    },
+    "symptom_nlp": {
+        "name": "Symptom Text Classifier (Random Forest + TF-IDF)",
+        "supported_parts": ("All (text-based advisory)",),
+        "checkpoint": "agrivision_symptom_model.pkl",
+    },
+    "visual_inspector": {
+        "name": "Local Visual Feature Inspector (OpenCV)",
+        "supported_parts": ("All",),
+        "scope": "Preliminary visual observations only (never classifies diseases).",
+    },
+}
 
 __all__ = [
     "NUM_CLASSES",
     "WEIGHTS_LABELS",
     "VERIFIED_VISION_CROPS",
     "EXTENDED_AGRICULTURAL_CROPS",
+    "CROP_CATEGORIES",
     "PLANT_PART_OPTIONS",
+    "MODEL_CAPABILITY_REGISTRY",
     "get_device",
     "build_model",
     "extract_state_dict",
@@ -118,6 +182,7 @@ __all__ = [
     "available_weights",
     "is_model_loaded",
     "model_status",
+    "detailed_model_setup_status",
     "preprocess_transform",
     "augment_transform",
     "ensure_model_weights",
@@ -239,6 +304,36 @@ def model_status() -> Dict[str, Any]:
         "class_names_path": str(CLASS_NAMES_PATH),
         "num_classes": len(load_class_names()),
         "device": str(get_device()),
+    }
+
+def detailed_model_setup_status() -> Dict[str, Any]:
+    """Return clear file-presence and setup instructions for Crop Doctor models."""
+    from utils.helpers import SYMPTOM_MODEL_PATH
+
+    missing_files: List[Dict[str, str]] = []
+    if not FINE_TUNED_MODEL_PATH.exists() and not PRETRAINED_MODEL_PATH.exists():
+        missing_files.append({
+            "file": f"models/{FINE_TUNED_MODEL_PATH.name} (or models/{PRETRAINED_MODEL_PATH.name})",
+            "purpose": "MobileNetV2 38-class leaf disease model",
+            "command": "python training/download_model.py",
+        })
+    if not CLASS_NAMES_PATH.exists():
+        missing_files.append({
+            "file": f"models/{CLASS_NAMES_PATH.name}",
+            "purpose": "38-class PlantVillage label mapping",
+            "command": "python training/download_model.py",
+        })
+    if not SYMPTOM_MODEL_PATH.exists():
+        missing_files.append({
+            "file": f"models/{SYMPTOM_MODEL_PATH.name}",
+            "purpose": "Random Forest symptom text classifier",
+            "command": "python training/train_symptom_model.py",
+        })
+    return {
+        "vision_ready": FINE_TUNED_MODEL_PATH.exists() or PRETRAINED_MODEL_PATH.exists(),
+        "symptom_ready": SYMPTOM_MODEL_PATH.exists(),
+        "missing_files": missing_files,
+        "status": model_status(),
     }
 
 # Pre-processing transforms
