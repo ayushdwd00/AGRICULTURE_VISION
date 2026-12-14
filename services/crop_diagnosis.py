@@ -262,6 +262,7 @@ def _format_plant_part_label(plant_part: str) -> str:
 def _derive_possible_causes(
     *,
     image_prediction: bool,
+    model_confident: bool,
     image_result: Optional[Dict[str, Any]],
     combined: Dict[str, Any],
     inspection: Optional[Dict[str, Any]],
@@ -279,9 +280,10 @@ def _derive_possible_causes(
     signals = (inspection or {}).get("signals", {})
     lesion_count = (inspection or {}).get("lesion_region_count", 0)
     yellow_count = (inspection or {}).get("yellow_region_count", 0)
-    has_dark_lesions = lesion_count > 0 or signals.get("dark_lesions", 0.0) >= 0.06
-    has_yellowing = yellow_count > 0 or signals.get("yellowing", 0.0) >= 0.08
-    has_pale = signals.get("pale_patches", 0.0) >= 0.10
+    has_abnormalities = bool((inspection or {}).get("has_abnormalities"))
+    has_dark_lesions = lesion_count > 0 or signals.get("dark_lesions", 0.0) >= 0.085
+    has_yellowing = yellow_count > 0 or signals.get("yellowing", 0.0) >= 0.09
+    has_pale = signals.get("pale_patches", 0.0) >= 0.12
 
     obs_text_all = " ".join(
         [
@@ -290,56 +292,60 @@ def _derive_possible_causes(
         ]
     ).lower()
 
-    if image_prediction and image_result:
+    if image_prediction and model_confident and image_result:
         label = str(image_result.get("label") or "")
         pretty = str(image_result.get("pretty_label") or label)
         cat = str(image_result.get("category") or "unknown").lower()
         conf = float(image_result.get("confidence") or 0.0)
 
-        if is_healthy_label(label):
+        if is_healthy_label(label) and not has_abnormalities and not symptom_description:
             return [], (
-                "The leaf classifier matched healthy foliage patterns; no disease cause is indicated."
+                "The leaf classifier matched healthy foliage patterns and no dark spots or "
+                "discoloration were detected visually."
             )
 
-        family_map = {
-            "fungal": "Fungal infection",
-            "bacterial": "Bacterial infection",
-            "viral": "Viral infection",
-            "pest": "Pest damage",
-        }
-        primary_group = family_map.get(cat, "Plant stress or infection")
-        causes.append({
-            "name": f"{pretty} ({primary_group})",
-            "likelihood": "Primary model match",
-            "why_it_may_fit": (
-                f"Leaf image patterns closely align with {pretty} in the 38-class leaf model "
-                f"({conf * 100:.1f}% output score). Confirm with other leaves before treatment."
-            ),
-        })
-
-        if not combined.get("agreement", True) and symptom_result and not symptom_result.get("error"):
+        if not is_healthy_label(label):
+            family_map = {
+                "fungal": "Fungal infection",
+                "bacterial": "Bacterial infection",
+                "viral": "Viral infection",
+                "pest": "Pest damage",
+            }
+            primary_group = family_map.get(cat, "Plant stress or infection")
             causes.append({
-                "name": f"{symptom_result.get('pretty_label')} (from your description)",
-                "likelihood": "Alternative explanation",
+                "name": f"{pretty} ({primary_group})",
+                "likelihood": "Primary model match",
                 "why_it_may_fit": (
-                    "Your written symptom description points toward a different stress family than "
-                    "the photo alone, so both possibilities should be checked on live plants."
-                ),
-            })
-        elif conf < 0.85:
-            causes.append({
-                "name": "Overlapping foliar spots or environmental stress",
-                "likelihood": "Alternative explanation",
-                "why_it_may_fit": (
-                    "Early fungal, bacterial, and moisture-stress marks can look similar in a single "
-                    "leaf photograph."
+                    f"Leaf image patterns closely align with {pretty} in the 38-class leaf model "
+                    f"({conf * 100:.1f}% output score). Confirm with other leaves before treatment."
                 ),
             })
 
-        return causes, (
-            "These possibilities are derived from the leaf model and your symptom notes; "
-            "they are preliminary and not a laboratory-confirmed diagnosis."
-        )
+            if not combined.get("agreement", True) and symptom_result and not symptom_result.get("error"):
+                causes.append({
+                    "name": f"{symptom_result.get('pretty_label')} (from your description)",
+                    "likelihood": "Alternative explanation",
+                    "why_it_may_fit": (
+                        "Your written symptom description points toward a different stress family than "
+                        "the photo alone, so both possibilities should be checked on live plants."
+                    ),
+                })
+            elif conf < 0.85:
+                causes.append({
+                    "name": "Overlapping foliar spots or environmental stress",
+                    "likelihood": "Alternative explanation",
+                    "why_it_may_fit": (
+                        "Early fungal, bacterial, and moisture-stress marks can look similar in a single "
+                        "leaf photograph."
+                    ),
+                })
+
+            return causes, (
+                "These possibilities are derived from the leaf model and your symptom notes; "
+                "they are preliminary and not a laboratory-confirmed diagnosis."
+            )
+        # If CNN predicted healthy but visual inspection/symptoms DID detect abnormalities,
+        # continue below to provide honest visual-observation causes rather than returning [].
 
     mentions_rot_lesion = any(
         w in obs_text_all for w in ("lesion", "sunken", "dark", "necrotic", "brown", "rot", "spot", "blight")
@@ -455,60 +461,141 @@ def _derive_possible_causes(
 def _assess_severity(
     *,
     image_prediction: bool,
+    model_confident: bool,
     image_result: Optional[Dict[str, Any]],
     inspection: Optional[Dict[str, Any]],
     symptom_result: Optional[Dict[str, Any]],
+    symptom_description: Optional[str],
+    has_primary_image: bool,
 ) -> Dict[str, str]:
-    """Return qualitative Low / Moderate / High / None (healthy) / Undetermined severity."""
-    if image_prediction and image_result:
-        if is_healthy_label(str(image_result.get("label") or "")):
-            return {
-                "level": "None (healthy)",
-                "reason": "The leaf model classified the visible leaf as healthy.",
-                "limitations": "Checks only the photographed leaf surface; inspect the rest of the plant.",
-            }
-        raw_sev = str(image_result.get("severity") or "Moderate")
-        mapped = {"Mild": "Low", "Moderate": "Moderate", "Severe": "High"}.get(raw_sev, "Moderate")
-        return {
-            "level": mapped,
-            "reason": (
-                f"Estimated from the predicted leaf condition ({image_result.get('pretty_label')}) "
-                f"and model output strength."
-            ),
-            "limitations": "Single-photo assessment does not measure total field loss or root health.",
-        }
+    """
+    Determine severity consistently across CNN output, detected visual
+    abnormalities, image quality, and optional symptom notes.
 
+    Categories:
+    - No visible abnormalities detected
+    - Visible abnormalities detected
+    - Possible moderate damage
+    - Extensive visible damage
+    - Unable to assess reliably
+    """
+    has_abnormalities = bool((inspection or {}).get("has_abnormalities"))
     visual_sev = (inspection or {}).get("visual_severity")
     visual_reason = (inspection or {}).get("severity_reason")
-    if visual_sev:
+    likely_plant = bool((inspection or {}).get("likely_plant_photo", True))
+    quality_ok = bool(((inspection or {}).get("image_quality") or {}).get("is_suitable", True))
+    seg_ok = bool((inspection or {}).get("segmentation_reliable", True))
+
+    rank = {
+        "No visible abnormalities detected": 0,
+        "Visible abnormalities detected": 1,
+        "Possible moderate damage": 2,
+        "Extensive visible damage": 3,
+    }
+    inv_rank = {v: k for k, v in rank.items()}
+
+    # 1. Visual evidence from OpenCV inspection
+    vis_level: Optional[str] = None
+    if has_abnormalities and visual_sev:
+        vis_level = visual_sev
+
+    # 2. Reliable CNN evidence (only when confidence >= 0.70 and margin >= 0.12)
+    cnn_level: Optional[str] = None
+    cnn_healthy = False
+    if image_prediction and model_confident and image_result:
+        if is_healthy_label(str(image_result.get("label") or "")):
+            cnn_healthy = True
+            cnn_level = "No visible abnormalities detected"
+        else:
+            raw_sev = str(image_result.get("severity") or "Moderate")
+            cnn_level = {
+                "Mild": "Visible abnormalities detected",
+                "Moderate": "Possible moderate damage",
+                "Severe": "Extensive visible damage",
+            }.get(raw_sev, "Possible moderate damage")
+
+    # 3. Symptom-text evidence
+    sym_level: Optional[str] = None
+    if symptom_result and not symptom_result.get("error") and symptom_result.get("severity"):
+        raw_s = str(symptom_result["severity"])
+        if "healthy" not in raw_s.lower():
+            sym_level = {
+                "Mild": "Visible abnormalities detected",
+                "Moderate": "Possible moderate damage",
+                "Severe": "Extensive visible damage",
+            }.get(raw_s, "Visible abnormalities detected")
+
+    # Never label an image healthy when visual abnormalities or symptom issues exist
+    if cnn_healthy and (has_abnormalities or sym_level is not None):
+        combined_rank = max(
+            rank.get(vis_level or "Visible abnormalities detected", 1),
+            rank.get(sym_level or "Visible abnormalities detected", 1),
+        )
         return {
-            "level": visual_sev,
-            "reason": visual_reason or "Based on the extent of visible dark marks or discoloration in the image.",
+            "level": inv_rank[combined_rank],
+            "reason": (
+                "Although the leaf model leaned toward a healthy class, visual inspection detected "
+                "dark marks or discoloration on the plant surface, so this specimen should not be "
+                "assumed healthy."
+            ),
             "limitations": (
-                "Preliminary visual severity from 2D photo contrast only; internal tissue decay and "
-                "overall plant spread cannot be measured from this image alone."
+                "Visual contrast and single-photo views cannot confirm internal tissue status or "
+                "overall field spread."
             ),
         }
 
-    if symptom_result and not symptom_result.get("error") and symptom_result.get("severity"):
-        raw_sev = str(symptom_result["severity"])
-        if "healthy" in raw_sev.lower():
-            return {
-                "level": "Low",
-                "reason": "Symptom text did not indicate severe visible stress.",
-                "limitations": "Based only on text description without a confirmed image diagnosis.",
-            }
-        mapped = {"Mild": "Low", "Moderate": "Moderate", "Severe": "High"}.get(raw_sev, "Moderate")
+    # Combine non-healthy evidence sources using the highest reliable signal
+    active_levels = [lvl for lvl in (vis_level, cnn_level, sym_level) if lvl and lvl in rank and rank[lvl] > 0]
+    if active_levels:
+        best_rank = max(rank[lvl] for lvl in active_levels)
+        chosen = inv_rank[best_rank]
+        reasons: List[str] = []
+        if cnn_level and rank.get(cnn_level, 0) > 0 and image_result:
+            reasons.append(
+                f"the leaf model predicted {image_result.get('pretty_label')} "
+                f"({float(image_result.get('confidence') or 0.0) * 100:.1f}% output score)"
+            )
+        if vis_level and visual_reason:
+            reasons.append(visual_reason[0].lower() + visual_reason[1:].rstrip("."))
+        if sym_level and symptom_result:
+            reasons.append(f"symptom notes point to {symptom_result.get('pretty_label')}")
         return {
-            "level": mapped,
-            "reason": f"Based on the symptoms described ({symptom_result.get('pretty_label')}).",
-            "limitations": "Text-only severity hint; confirm by checking multiple plants in the field.",
+            "level": chosen,
+            "reason": ("Severity is based on: " + "; ".join(reasons) + ".") if reasons else "Based on observed abnormalities.",
+            "limitations": (
+                "Preliminary single-submission assessment; does not measure exact affected plant "
+                "area percentage or total crop loss."
+            ),
+        }
+
+    # If image is unreadable / non-plant / severely blurry without clear evidence -> Unable to assess reliably
+    if has_primary_image and (not likely_plant or not seg_ok or not quality_ok):
+        return {
+            "level": "Unable to assess reliably",
+            "reason": (
+                "Image clarity, lighting, or background separation was not sufficient to confirm "
+                "plant condition reliably."
+            ),
+            "limitations": "Take a closer, well-lit, sharply focused photo of the affected plant part.",
+        }
+
+    if has_primary_image and (cnn_healthy or (likely_plant and not has_abnormalities and not symptom_description)):
+        return {
+            "level": "No visible abnormalities detected",
+            "reason": (
+                "No prominent dark spots, necrotic-looking patches, or yellowing were detected in "
+                "the segmented plant region."
+            ),
+            "limitations": (
+                "Checks only the visible surface in this photo; inspect leaf undersides, stems, and "
+                "nearby plants."
+            ),
         }
 
     return {
-        "level": "Undetermined",
-        "reason": "Not enough visible lesions or symptom details were detected to grade severity.",
-        "limitations": "Upload a closer photo of affected areas or describe the visible damage.",
+        "level": "Unable to assess reliably",
+        "reason": "Not enough clear visual or symptom evidence was available to grade severity.",
+        "limitations": "Upload a clear close-up photo or describe the visible damage.",
     }
 
 
@@ -678,11 +765,40 @@ def run_crop_diagnosis(
     has_image_output = bool(
         image_result and not image_result.get("error") and image_result.get("label")
     )
+    blur_score = float((image_quality or {}).get("blur_score") or 0.0)
+    is_blurry_photo = 0.0 < blur_score < 6.0
+    primary_likely_plant = bool((primary_inspection or {}).get("likely_plant_photo", True))
+    top_preds = image_result.get("top_predictions", []) if has_image_output and image_result else []
+    top1_conf = float(image_result.get("confidence") or 0.0) if has_image_output and image_result else 0.0
+    top2_conf = float(top_preds[1].get("confidence") or 0.0) if len(top_preds) >= 2 else 0.0
+    conf_margin = top1_conf - top2_conf
+    if selected_crop is None:
+        model_confident = bool(
+            has_image_output
+            and not is_blurry_photo
+            and primary_likely_plant
+            and top1_conf >= crop_doctor.THRESHOLD
+            and (len(top_preds) < 2 or conf_margin >= 0.12)
+        )
+    else:
+        model_confident = bool(
+            has_image_output
+            and not is_blurry_photo
+            and (len(top_preds) < 2 or conf_margin >= 0.12)
+        )
+    auto_uncertain = bool(
+        has_image_output
+        and (
+            is_blurry_photo
+            or (selected_crop is None and not model_confident)
+        )
+    )
+
     crop_matches_model = _crop_names_match(
         selected_crop,
         image_result.get("crop") if image_result else None,
     )
-    image_prediction = has_image_output and crop_matches_model
+    image_prediction = has_image_output and crop_matches_model and not auto_uncertain
 
     if eligibility["can_run_cnn"]:
         combined = crop_doctor.combine_signals(image_result, symptom_result)
@@ -727,11 +843,27 @@ def run_crop_diagnosis(
             "prompt": None,
         }
 
-    crop_name = (
-        selected_crop
-        or (image_result.get("crop") if image_prediction else None)
-        or (visual_review.get("crop") if visual_review else None)
+    model_predicted_crop = (
+        image_result.get("crop")
+        if has_image_output and model_confident and image_result
+        else ("Unable to identify reliably" if has_image_output else None)
     )
+    if selected_crop:
+        crop_name: Optional[str] = selected_crop
+        crop_basis = "Selected by you"
+    elif image_prediction and model_confident and image_result and image_result.get("crop"):
+        crop_name = image_result.get("crop")
+        crop_basis = "Model prediction"
+    elif auto_uncertain:
+        crop_name = "Unable to identify reliably"
+        crop_basis = "Model confidence too low to confirm crop"
+    elif visual_review and visual_review.get("crop"):
+        crop_name = visual_review.get("crop")
+        crop_basis = "AI visual estimate"
+    else:
+        crop_name = None
+        crop_basis = "Not identified"
+
     symptom_description = cleaned_symptoms or None
 
     observed_items: List[str] = []
@@ -750,10 +882,14 @@ def run_crop_diagnosis(
                 f"Additional uploaded photos ({len(image_inspections)} total) also show dark or discolored surface areas in {extra_lesions} photo(s)."
             )
 
-    if image_prediction:
+    if auto_uncertain:
+        assessment_type = "Uncertain model result — preliminary visual assessment"
+        visible_symptoms = "; ".join(observed_items) if observed_items else None
+        confidence: Optional[float] = None
+    elif image_prediction:
         assessment_type = "CNN diagnosis"
         visible_symptoms = "; ".join(observed_items) if observed_items else None
-        confidence: Optional[float] = float(image_result["confidence"])
+        confidence = float(image_result["confidence"])
     elif has_image_output and not crop_matches_model:
         assessment_type = "Model result does not match selected crop"
         visible_symptoms = "; ".join(observed_items) if observed_items else None
@@ -782,12 +918,24 @@ def run_crop_diagnosis(
 
     model_findings = (
         {
-            "label": image_result.get("pretty_label") or image_result["label"],
+            "label": (
+                "Unable to identify reliably"
+                if not model_confident
+                else (image_result.get("pretty_label") or image_result["label"])
+            ),
+            "candidate_label": image_result.get("pretty_label") or image_result["label"],
+            "predicted_crop": image_result.get("crop"),
             "score": float(image_result["confidence"]),
+            "is_confident": model_confident,
+            "is_uncertain": not model_confident,
             "scope": (
-                "The leaf model result disagrees with your selected crop; confirm the crop before relying on it."
-                if has_image_output and not crop_matches_model
-                else "Supported leaf-class prediction (not laboratory confirmation)."
+                "Confidence is too low (or top candidates are too close) to identify the crop or disease reliably."
+                if not model_confident
+                else (
+                    "The leaf model result disagrees with your selected crop; confirm the crop before relying on it."
+                    if has_image_output and not crop_matches_model
+                    else "Supported leaf-class prediction (not laboratory confirmation)."
+                )
             ),
             "top_predictions": image_result.get("top_predictions", []),
         }
@@ -797,17 +945,18 @@ def run_crop_diagnosis(
 
     possible_causes, derived_cause_note = _derive_possible_causes(
         image_prediction=image_prediction,
+        model_confident=model_confident,
         image_result=image_result,
         combined=combined,
         inspection=primary_inspection,
         symptom_result=symptom_result,
         symptom_description=symptom_description,
         category_key=eligibility["category_key"],
-        crop_name=crop_name,
+        crop_name=crop_name if crop_name != "Unable to identify reliably" else selected_crop,
         visual_review=visual_review,
     )
 
-    if has_image_output and not crop_matches_model:
+    if has_image_output and not crop_matches_model and model_confident:
         cause_note = (
             f"The leaf model predicted a different crop ('{image_result.get('crop')}') from "
             f"your selection ('{selected_crop}'). Please confirm which crop is pictured and "
@@ -821,13 +970,16 @@ def run_crop_diagnosis(
 
     severity_info = _assess_severity(
         image_prediction=image_prediction,
+        model_confident=model_confident,
         image_result=image_result,
         inspection=primary_inspection,
         symptom_result=symptom_result,
+        symptom_description=symptom_description,
+        has_primary_image=primary_image is not None,
     )
 
     next_steps = _build_next_steps(
-        image_prediction=image_prediction,
+        image_prediction=image_prediction and model_confident,
         image_result=image_result,
         category_key=eligibility["category_key"],
         causes=possible_causes,
@@ -835,7 +987,9 @@ def run_crop_diagnosis(
     )
     recommendations = list(next_steps)
 
-    if image_prediction:
+    if auto_uncertain:
+        status = "Unable to identify reliably"
+    elif image_prediction:
         status = "Supported model assessment"
     elif has_image_output and not crop_matches_model:
         status = "More information needed"
@@ -859,7 +1013,9 @@ def run_crop_diagnosis(
             "stage": "3. Leaf Disease CNN",
             "status": (
                 "Applied"
-                if image_prediction
+                if (image_prediction and model_confident)
+                else "Low confidence"
+                if (has_image_output and not model_confident)
                 else "Disagreement"
                 if (has_image_output and not crop_matches_model)
                 else "Error"
@@ -881,21 +1037,16 @@ def run_crop_diagnosis(
 
     assessment_report = {
         "crop": crop_name,
-        "crop_basis": (
-            "Selected by you"
-            if selected_crop
-            else "CNN prediction"
-            if image_prediction and image_result and image_result.get("crop")
-            else "AI visual estimate"
-            if visual_review and crop_name
-            else "Not identified"
-        ),
+        "crop_basis": crop_basis,
+        "user_selected_crop": selected_crop,
+        "model_predicted_crop": model_predicted_crop,
         "plant_category": plant_category or "Not specified",
         "variety": (variety or "").strip() or None,
         "growth_stage": growth_stage if growth_stage and growth_stage != "Not specified" else None,
         "location": (location or "").strip() or None,
         "plant_part": plant_part_label,
         "visual_part_clue": primary_inspection.get("visual_part_clue") if primary_inspection else None,
+        "segmentation_reliable": bool(primary_inspection.get("segmentation_reliable", False)) if primary_inspection else False,
         "assessment_date": assessment_date,
         "image_count": len(uploaded_images),
         "visible_symptoms": visible_symptoms,
@@ -904,10 +1055,10 @@ def run_crop_diagnosis(
         "observed_plant_parts": visual_review.get("plant_parts", []) if visual_review else [],
         "assessment_type": assessment_type,
         "status": status,
-        "is_preliminary": not image_prediction,
+        "is_preliminary": not (image_prediction and model_confident),
         "model_findings": model_findings,
         "model_score": confidence,
-        "model_used": image_result.get("model_used") if image_prediction and image_result else None,
+        "model_used": image_result.get("model_used") if image_prediction and model_confident and image_result else None,
         "explanation_text": explanation.get("text"),
         "possible_causes": possible_causes,
         "cause_note": cause_note,
@@ -927,7 +1078,7 @@ def run_crop_diagnosis(
         ),
         "preliminary_note": (
             "This assessment is preliminary and is not a laboratory-confirmed diagnosis."
-            if not image_prediction
+            if not (image_prediction and model_confident)
             else None
         ),
         "visual_review_error": visual_review_error,

@@ -465,12 +465,19 @@ def plot_visual_observations_chart(visual_signals: Dict[str, float]) -> Optional
 
 
 def plot_severity_gauge(severity_level: str) -> Optional[go.Figure]:
-    """Render a clean qualitative severity indicator (None/Healthy, Low, Moderate, High)."""
+    """
+    Render a clean qualitative severity indicator when severity can be measured.
+    Returns None when severity is 'Unable to assess reliably' or undetermined.
+    """
     mapping = {
-        "None (healthy)": (12, "#166534", "Healthy"),
-        "Low": (32, "#2D5A27", "Low"),
-        "Moderate": (62, "#D97706", "Moderate"),
-        "High": (88, "#B91C1C", "High"),
+        "No visible abnormalities detected": (12, "#166534", "No Visible Abnormalities"),
+        "None (healthy)": (12, "#166534", "No Visible Abnormalities"),
+        "Visible abnormalities detected": (36, "#4A7C59", "Visible Abnormalities"),
+        "Low": (36, "#4A7C59", "Visible Abnormalities"),
+        "Possible moderate damage": (62, "#D97706", "Moderate Damage"),
+        "Moderate": (62, "#D97706", "Moderate Damage"),
+        "Extensive visible damage": (88, "#B91C1C", "Extensive Damage"),
+        "High": (88, "#B91C1C", "Extensive Damage"),
     }
     if severity_level not in mapping:
         return None
@@ -480,9 +487,9 @@ def plot_severity_gauge(severity_level: str) -> Optional[go.Figure]:
         go.Indicator(
             mode="gauge",
             value=val,
-            title={"text": f"Severity Level: {label}", "font": {"size": 14, "color": "#1B3D26"}},
+            title={"text": f"Severity: {label}", "font": {"size": 14, "color": "#1B3D26"}},
             gauge={
-                "axis": {"range": [0, 100], "tickvals": [15, 45, 75, 95], "ticktext": ["Healthy", "Low", "Moderate", "High"]},
+                "axis": {"range": [0, 100], "tickvals": [13, 38, 63, 88], "ticktext": ["None", "Visible", "Moderate", "Extensive"]},
                 "bar": {"color": bar_color, "thickness": 0.35},
                 "bgcolor": "#F7F5EE",
                 "steps": [
@@ -514,6 +521,8 @@ def plot_diagnostic_flow(flow_steps: List[Dict[str, str]]) -> Optional[go.Figure
         "Preliminary visual assessment": "#D97706",
         "Preliminary assessment": "#D97706",
         "Outside Scope": "#D97706",
+        "Low confidence": "#D97706",
+        "Unable to identify reliably": "#D97706",
         "Disagreement": "#B91C1C",
         "More information needed": "#B91C1C",
         "Error": "#B91C1C",

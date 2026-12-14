@@ -573,68 +573,72 @@ if diag is not None and diag.get("assessment_report"):
 
     # 1. Assessment Overview
     st.markdown("### 1. Assessment Overview")
-    ov_col1, ov_col2 = st.columns([1.15, 0.85], gap="medium")
+    sev_info = report.get("severity") or {}
+    sev_level = sev_info.get("level", "Unable to assess reliably")
+    sev_color = (
+        "#166534" if sev_level == "No visible abnormalities detected"
+        else "#4A7C59" if sev_level == "Visible abnormalities detected"
+        else "#D97706" if sev_level == "Possible moderate damage"
+        else "#B91C1C" if sev_level == "Extensive visible damage"
+        else "#5E6057"
+    )
 
-    with ov_col1:
-        k1, k2, k3 = st.columns(3)
-        with k1:
-            render_metric_card(
-                label="Crop",
-                value=report.get("crop") or "Not identified",
-                subtext=report.get("crop_basis") or "Context",
-                border_color="#1B3D26",
-            )
-        with k2:
-            render_metric_card(
-                label="Plant Part",
-                value=report.get("plant_part") or "Not selected",
-                subtext=report.get("visual_part_clue") or "Submitted specimen",
-                border_color="#2D5A27",
-            )
-        with k3:
-            sev_level = (report.get("severity") or {}).get("level", "Undetermined")
-            sev_color = (
-                "#166534" if sev_level in ("None (healthy)", "Low")
-                else "#D97706" if sev_level == "Moderate"
-                else "#B91C1C" if sev_level == "High"
-                else "#5E6057"
-            )
-            render_metric_card(
-                label="Severity",
-                value=sev_level,
-                subtext=report.get("status") or "Assessment",
-                border_color=sev_color,
-            )
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        render_metric_card(
+            label="Crop",
+            value=report.get("crop") or "Not identified",
+            subtext=report.get("crop_basis") or "Context",
+            border_color="#1B3D26",
+        )
+    with k2:
+        render_metric_card(
+            label="Plant Part",
+            value=report.get("plant_part") or "Not selected",
+            subtext=report.get("visual_part_clue") or "Submitted specimen",
+            border_color="#2D5A27",
+        )
+    with k3:
+        render_metric_card(
+            label="Assessment Status",
+            value=report.get("status") or "Assessment",
+            subtext=report.get("assessment_type") or "",
+            border_color="#1B3D26" if not report.get("is_preliminary") else "#D97706",
+        )
+    with k4:
+        render_metric_card(
+            label="Severity",
+            value=sev_level,
+            subtext="Preliminary visual & model synthesis" if report.get("is_preliminary") else "Model & visual synthesis",
+            border_color=sev_color,
+        )
 
-        meta_parts = [f"**Assessment date:** {report.get('assessment_date')}"]
-        meta_parts.append(f"**Assessment type:** {report.get('assessment_type')}")
-        if report.get("variety"):
-            meta_parts.append(f"**Variety:** {report['variety']}")
-        if report.get("growth_stage"):
-            meta_parts.append(f"**Growth stage:** {report['growth_stage']}")
-        if report.get("location"):
-            meta_parts.append(f"**Location:** {report['location']}")
-        if report.get("model_used"):
-            meta_parts.append(f"**Leaf model:** {report['model_used']}")
-        st.markdown(" · ".join(meta_parts))
+    meta_parts = [f"**Assessment date:** {report.get('assessment_date')}"]
+    if report.get("user_selected_crop"):
+        meta_parts.append(f"**Your selected crop:** {report['user_selected_crop']}")
+    if report.get("model_predicted_crop"):
+        meta_parts.append(f"**Leaf model crop:** {report['model_predicted_crop']}")
+    if report.get("variety"):
+        meta_parts.append(f"**Variety:** {report['variety']}")
+    if report.get("growth_stage"):
+        meta_parts.append(f"**Growth stage:** {report['growth_stage']}")
+    if report.get("location"):
+        meta_parts.append(f"**Location:** {report['location']}")
+    if report.get("model_used"):
+        meta_parts.append(f"**Leaf model:** {report['model_used']}")
+    st.markdown(" · ".join(meta_parts))
 
-    with ov_col2:
-        annotated_img = report.get("annotated_image")
-        if annotated_img is not None:
-            st.image(
-                annotated_img,
-                caption="Detected dark/discolored regions highlighted for review",
-                use_container_width=True,
-            )
-        elif active_images:
-            st.image(
-                resize_thumbnail(active_images[0], max_dim=640),
-                caption=active_filenames[0],
-                use_container_width=True,
-            )
+    if sev_info.get("reason"):
+        st.write(f"**Severity basis:** {sev_info['reason']}")
+    if sev_info.get("limitations"):
+        st.caption(f"Assessment limitations: {sev_info['limitations']}")
 
-    # 2. What We Observed
-    st.markdown("### 2. What We Observed")
+    sev_fig = plot_severity_gauge(sev_level)
+    if sev_fig is not None:
+        st.plotly_chart(sev_fig, use_container_width=True)
+
+    # 2. What We Detected
+    st.markdown("### 2. What We Detected")
     obs_col1, obs_col2 = st.columns([1.1, 0.9], gap="medium")
     with obs_col1:
         observed_items = report.get("observed_items") or []
@@ -653,7 +657,7 @@ if diag is not None and diag.get("assessment_report"):
         iq = report.get("image_quality")
         if iq:
             if iq.get("issues"):
-                st.caption("Photo note: " + " ".join(iq["issues"]))
+                st.caption("Photo quality note: " + " ".join(iq["issues"]))
             st.caption(f"Image resolution inspected: {iq['width']} × {iq['height']} px")
 
     with obs_col2:
@@ -661,8 +665,8 @@ if diag is not None and diag.get("assessment_report"):
         if vis_fig is not None:
             st.plotly_chart(vis_fig, use_container_width=True)
 
-    # 3. AI Assessment
-    st.markdown("### 3. AI Assessment")
+    # 3. Model Findings
+    st.markdown("### 3. Model Findings")
     model_findings = report.get("model_findings")
     if model_findings and not report.get("is_preliminary"):
         ai_col1, ai_col2 = st.columns([1.05, 0.95], gap="medium")
@@ -670,9 +674,9 @@ if diag is not None and diag.get("assessment_report"):
             st.markdown(
                 f"""
                 <div style="background:#FFFFFF;border:1px solid rgba(27,61,38,0.12);border-left:4px solid #1B3D26;border-radius:12px;padding:1.2rem;box-shadow:0 3px 12px rgba(0,0,0,0.03);">
-                    <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.06em;color:#2D5A27;font-weight:700;margin-bottom:4px;">Model-Supported Leaf Assessment (Preliminary)</div>
+                    <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.06em;color:#2D5A27;font-weight:700;margin-bottom:4px;">Model Prediction (Preliminary — Leaf Classifier)</div>
                     <div style="font-size:1.2rem;font-weight:700;color:#1B3D26;margin-bottom:6px;">{model_findings['label']}</div>
-                    <div style="font-size:0.9rem;color:#2A2A26;margin-bottom:8px;"><b>Model output score:</b> {model_findings['score'] * 100:.1f}% <span style="color:#5E6057;">(not laboratory confirmation)</span></div>
+                    <div style="font-size:0.9rem;color:#2A2A26;margin-bottom:8px;"><b>Model output score:</b> {model_findings['score'] * 100:.1f}% <span style="color:#5E6057;">({model_findings.get('scope', 'not laboratory confirmation')})</span></div>
                     <p style="font-size:0.93rem;line-height:1.55;color:#1C241B;margin:0;">{report.get('explanation_text') or ''}</p>
                 </div>
                 """,
@@ -687,21 +691,43 @@ if diag is not None and diag.get("assessment_report"):
                     plot_top_predictions(model_findings["top_predictions"]),
                     use_container_width=True,
                 )
+    elif model_findings and model_findings.get("is_uncertain"):
+        ai_col1, ai_col2 = st.columns([1.05, 0.95], gap="medium")
+        with ai_col1:
+            render_alert_box(
+                f"Unable to identify reliably: the leaf model's top score ({model_findings['score'] * 100:.1f}% for {model_findings.get('candidate_label')}) is below the {CONFIDENCE_THRESHOLD * 100:.0f}% reliability threshold or too close to alternative candidates. Do not treat this as a confirmed crop or disease.",
+                tone="warn",
+            )
+            st.caption(model_findings.get("scope", ""))
+        with ai_col2:
+            if model_findings.get("top_predictions"):
+                st.plotly_chart(
+                    plot_top_predictions(model_findings["top_predictions"]),
+                    use_container_width=True,
+                )
     elif model_findings and report.get("is_preliminary"):
-        # Crop disagreement between selected crop and leaf CNN
-        render_alert_box(
-            f"Crop mismatch: {report.get('cause_note')}",
-            tone="warn",
-        )
-        st.write(
-            f"**Leaf model output (unconfirmed):** {model_findings['label']} "
-            f"({model_findings['score'] * 100:.1f}% model score)"
-        )
+        ai_col1, ai_col2 = st.columns([1.05, 0.95], gap="medium")
+        with ai_col1:
+            render_alert_box(
+                f"Crop mismatch: {report.get('cause_note')}",
+                tone="warn",
+            )
+            st.write(
+                f"**Your selected crop:** {report.get('user_selected_crop')} · "
+                f"**Leaf model candidate:** {model_findings.get('candidate_label')} "
+                f"({model_findings['score'] * 100:.1f}% model score)"
+            )
+        with ai_col2:
+            if model_findings.get("top_predictions"):
+                st.plotly_chart(
+                    plot_top_predictions(model_findings["top_predictions"]),
+                    use_container_width=True,
+                )
     else:
         st.markdown(
             f"""
             <div style="background:#FFFDF7;border:1px solid #FDE68A;border-left:4px solid #D97706;border-radius:12px;padding:1.1rem 1.3rem;margin-bottom:10px;">
-                <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.06em;color:#92400E;font-weight:700;margin-bottom:4px;">Preliminary Assessment (Outside Leaf Classifier Scope)</div>
+                <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.06em;color:#92400E;font-weight:700;margin-bottom:4px;">Preliminary Visual Inference (Outside Leaf Classifier Scope)</div>
                 <p style="font-size:0.93rem;line-height:1.55;color:#2A2A26;margin:0;">{report.get('explanation_text')}</p>
             </div>
             """,
@@ -709,7 +735,7 @@ if diag is not None and diag.get("assessment_report"):
         )
 
     if symp_res and not symp_res.get("error"):
-        with st.expander("Separate symptom-text classifier indicator"):
+        with st.expander("User-described symptom classifier indicator (text only)"):
             st.write(
                 f"**Text indicator:** {symp_res.get('pretty_label')} "
                 f"({symp_res.get('confidence', 0.0) * 100:.1f}% text model score)"
@@ -752,8 +778,40 @@ if diag is not None and diag.get("assessment_report"):
                     with col:
                         st.image(gc[key], caption=caption, use_container_width=True)
 
-    # 4. Possible Causes
-    st.markdown("### 4. Possible Causes")
+    # 4. Visual Evidence
+    if active_images:
+        st.markdown("### 4. Visual Evidence")
+        annotated_img = report.get("annotated_image")
+        if annotated_img is not None and report.get("segmentation_reliable"):
+            ev_col1, ev_col2 = st.columns(2, gap="medium")
+            with ev_col1:
+                st.image(
+                    resize_thumbnail(active_images[0], max_dim=640),
+                    caption=f"Original uploaded image ({active_filenames[0]})",
+                    use_container_width=True,
+                )
+            with ev_col2:
+                st.image(
+                    annotated_img,
+                    caption="Detected affected regions inside segmented plant (visual cues only)",
+                    use_container_width=True,
+                )
+        else:
+            st.image(
+                resize_thumbnail(active_images[0], max_dim=640),
+                caption=(
+                    f"Original uploaded image ({active_filenames[0]}) — shown without region boxes "
+                    + (
+                        "because plant segmentation was unreliable."
+                        if not report.get("segmentation_reliable")
+                        else "because no distinct localized spot or yellowing boxes were detected."
+                    )
+                ),
+                use_container_width=False,
+            )
+
+    # 5. Possible Causes
+    st.markdown("### 5. Possible Causes")
     causes = report.get("possible_causes") or []
     if causes:
         for cause in causes:
@@ -765,28 +823,13 @@ if diag is not None and diag.get("assessment_report"):
     else:
         st.write(report.get("cause_note") or "Not enough symptom evidence to suggest specific causes.")
 
-    # 5. Severity and Risk
-    st.markdown("### 5. Severity and Risk")
-    sev_info = report.get("severity") or {}
-    sev_col1, sev_col2 = st.columns([1.15, 0.85], gap="medium")
-    with sev_col1:
-        st.write(f"**Severity level:** {sev_info.get('level', 'Undetermined')}")
-        if sev_info.get("reason"):
-            st.write(f"**Basis:** {sev_info['reason']}")
-        if sev_info.get("limitations"):
-            st.caption(f"Limitations: {sev_info['limitations']}")
-    with sev_col2:
-        sev_fig = plot_severity_gauge(sev_info.get("level", ""))
-        if sev_fig is not None:
-            st.plotly_chart(sev_fig, use_container_width=True)
-
-    # 6. Recommended Next Steps
-    st.markdown("### 6. Recommended Next Steps")
+    # 6. Recommended Actions
+    st.markdown("### 6. Recommended Actions")
     for step in report.get("next_steps") or []:
         st.write(f"- {step}")
 
-    # 7. When to Get Expert Help
-    st.markdown("### 7. When to Get Expert Help")
+    # 7. When to Seek Expert Help
+    st.markdown("### 7. When to Seek Expert Help")
     st.write(report.get("further_help"))
     if report.get("preliminary_note"):
         st.caption(report["preliminary_note"])

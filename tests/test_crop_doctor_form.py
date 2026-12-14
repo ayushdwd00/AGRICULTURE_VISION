@@ -273,7 +273,7 @@ class CropDoctorFormTests(unittest.TestCase):
         report = at.session_state["diagnosis_result"]["assessment_report"]
         self.assertEqual(report["assessment_type"], "CNN diagnosis")
         self.assertEqual(report["crop"], "Tomato")
-        self.assertEqual(report["severity"]["level"], "None (healthy)")
+        self.assertEqual(report["severity"]["level"], "No visible abnormalities detected")
         self.assertEqual(report["possible_causes"], [])
 
         # Sequential switch to Fruit clears stale diagnosis_result
@@ -309,16 +309,19 @@ class CropDoctorFormTests(unittest.TestCase):
         self.assertIsNone(report["model_score"])
         self.assertIsNotNone(report["annotated_image"])
         self.assertTrue(report["possible_causes"])
-        self.assertIn(report["severity"]["level"], ("Low", "Moderate", "High"))
+        self.assertIn(
+            report["severity"]["level"],
+            ("Visible abnormalities detected", "Possible moderate damage", "Extensive visible damage"),
+        )
         md_text = _all_markdown_text(at)
         for heading in (
             "1. Assessment Overview",
-            "2. What We Observed",
-            "3. AI Assessment",
-            "4. Possible Causes",
-            "5. Severity and Risk",
-            "6. Recommended Next Steps",
-            "7. When to Get Expert Help",
+            "2. What We Detected",
+            "3. Model Findings",
+            "4. Visual Evidence",
+            "5. Possible Causes",
+            "6. Recommended Actions",
+            "7. When to Seek Expert Help",
         ):
             self.assertIn(heading, md_text)
 
@@ -340,6 +343,123 @@ class CropDoctorFormTests(unittest.TestCase):
             self.assertTrue(rep["is_preliminary"])
             self.assertEqual(rep["crop"], crop_name)
             self.assertTrue(rep["next_steps"])
+
+    def test_low_confidence_auto_detect_and_healthy_vs_spots_regression(self):
+        from PIL import ImageDraw, ImageFilter
+        from components.visualizations import plot_severity_gauge
+        from modules.crop_doctor import load_class_names
+        from modules.visual_inspector import inspect_plant_image
+        from utils.helpers import CANONICAL_PLANTVILLAGE_CLASSES
+
+        # 1. Exact class-index-to-label mapping check
+        self.assertEqual(load_class_names(), list(CANONICAL_PLANTVILLAGE_CLASSES))
+
+        # 2. Leaf with bright cream/yellowish wall + blue sky background + dark spot + yellowing inside leaf
+        spotted_leaf = Image.new("RGB", (320, 320), (240, 225, 165))
+        draw = ImageDraw.Draw(spotted_leaf)
+        draw.rectangle([0, 0, 320, 80], fill=(165, 210, 245))
+        draw.ellipse([70, 85, 250, 255], fill=(48, 135, 42))
+        draw.ellipse([120, 130, 155, 165], fill=(45, 28, 18))
+        draw.ellipse([175, 165, 212, 200], fill=(210, 190, 45))
+
+        insp = inspect_plant_image(spotted_leaf)
+        self.assertTrue(insp["segmentation_reliable"])
+        self.assertTrue(insp["has_abnormalities"])
+        for reg in insp["regions"]:
+            x1, y1, x2, y2 = reg["bbox_orig"]
+            self.assertGreaterEqual(x1, 65)
+            self.assertLessEqual(x2, 255)
+            self.assertGreaterEqual(y1, 80)
+            self.assertLessEqual(y2, 260)
+
+        # 3. Low-confidence Maize healthy prediction must NOT claim Maize or healthy!
+        low_conf_maize = {
+            "label": "Corn_(maize)___healthy",
+            "pretty_label": "Maize (Corn) - Healthy",
+            "crop": "Maize (Corn)",
+            "confidence": 0.48,
+            "category": "healthy",
+            "severity": "None (healthy)",
+            "top_predictions": [
+                {"label": "Corn_(maize)___healthy", "pretty_label": "Maize (Corn) - Healthy", "confidence": 0.48},
+                {"label": "Tomato___Early_blight", "pretty_label": "Tomato - Early blight", "confidence": 0.34},
+            ],
+            "error": None,
+        }
+        with (
+            patch.object(
+                crop_diagnosis,
+                "get_cached_vision_model",
+                return_value=(object(), list(CANONICAL_PLANTVILLAGE_CLASSES), Path("weights.pth")),
+            ),
+            patch.object(
+                crop_diagnosis.crop_doctor,
+                "predict_from_image",
+                return_value=low_conf_maize,
+            ),
+        ):
+            res = crop_diagnosis.run_crop_diagnosis(
+                image=spotted_leaf,
+                plant_part="🍃 Leaf / Foliage",
+                crop="Auto-detect from supported crops",
+            )
+
+        rep = res["assessment_report"]
+        self.assertEqual(rep["crop"], "Unable to identify reliably")
+        self.assertEqual(rep["status"], "Unable to identify reliably")
+        self.assertTrue(rep["model_findings"]["is_uncertain"])
+        self.assertNotEqual(rep["severity"]["level"], "No visible abnormalities detected")
+        self.assertIn(
+            rep["severity"]["level"],
+            ("Visible abnormalities detected", "Possible moderate damage", "Extensive visible damage"),
+        )
+        self.assertTrue(rep["possible_causes"])
+        self.assertIsNotNone(rep["annotated_image"])
+
+        # 4. Even high-confidence healthy CNN prediction must NOT say healthy if spots exist!
+        high_conf_healthy = dict(low_conf_maize, confidence=0.88, top_predictions=[
+            {"label": "Corn_(maize)___healthy", "pretty_label": "Maize (Corn) - Healthy", "confidence": 0.88},
+            {"label": "Tomato___Healthy", "pretty_label": "Tomato - Healthy", "confidence": 0.08},
+        ])
+        with (
+            patch.object(
+                crop_diagnosis,
+                "get_cached_vision_model",
+                return_value=(object(), list(CANONICAL_PLANTVILLAGE_CLASSES), Path("weights.pth")),
+            ),
+            patch.object(
+                crop_diagnosis.crop_doctor,
+                "predict_from_image",
+                return_value=high_conf_healthy,
+            ),
+        ):
+            res_high = crop_diagnosis.run_crop_diagnosis(
+                image=spotted_leaf,
+                plant_part="🍃 Leaf / Foliage",
+                crop="Auto-detect from supported crops",
+            )
+        self.assertNotEqual(res_high["assessment_report"]["severity"]["level"], "No visible abnormalities detected")
+        self.assertTrue(res_high["assessment_report"]["possible_causes"])
+
+        # 5. Severely blurry image suppresses unreliable boxes, gauge, and uncertain CNN label
+        blurry = spotted_leaf.filter(ImageFilter.GaussianBlur(10))
+        res_blur = crop_diagnosis.run_crop_diagnosis(
+            image=blurry,
+            plant_part="🍎 Fruit",
+            crop="Tomato",
+        )
+        self.assertIsNone(res_blur["assessment_report"]["annotated_image"])
+        self.assertEqual(res_blur["assessment_report"]["severity"]["level"], "Unable to assess reliably")
+        self.assertIsNone(plot_severity_gauge("Unable to assess reliably"))
+
+        res_blur_leaf = crop_diagnosis.run_crop_diagnosis(
+            image=blurry,
+            plant_part="🍃 Leaf / Foliage",
+            crop="Auto-detect from supported crops",
+        )
+        self.assertEqual(res_blur_leaf["assessment_report"]["severity"]["level"], "Unable to assess reliably")
+        if res_blur_leaf["assessment_report"]["model_findings"]:
+            self.assertTrue(res_blur_leaf["assessment_report"]["model_findings"]["is_uncertain"])
 
 
 if __name__ == "__main__":
